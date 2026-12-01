@@ -1,8 +1,8 @@
 ---
 name: blender-toon-workflow
-description: 使用统一 Toon Workflow 插件与公共 blenderctl 制作和精修三渲二风格，涵盖区域着色与混合 PBR、面部 SDF 影形、头部法向与头发高光、色阶配色、二维视口描边、镜头修形、环绕预览与后台线稿通道输出。接到角色或场景三渲二风格化、描边防抖排错或输出独立线色通道交下游合成时使用。
+description: 使用统一 Toon Workflow 插件与公共 blenderctl 制作和精修三渲二风格，涵盖区域着色与混合 PBR、面部 SDF 影形、头部与颈身法向、头发高光、Blender 5.3 实时眉眼透发、色阶配色与口腔舌影、二维视口描边、镜头修形、环绕预览与后台线稿通道输出。接到角色或场景三渲二风格化、眉眼透发配置、描边防抖清噪排错或输出独立线色通道交下游合成时使用。
 metadata:
-  version: "1.0.0"
+  version: "1.0.1"
 ---
 
 # Blender 三渲二工作流
@@ -54,9 +54,9 @@ $ctl = './blenderctl.ps1'
 1. **面部影形优先走 SDF**：已有 5.3 方向场时，从 `lighting-author` 的 `directional-face-inspect` 开始，核对头轴、实际采样 UV、脸域和原 Surface；首次连续面影绑定可登记主光、副光和轮廓光。需制作传统方向贴图时，用 `toon-workflow sdf-face` 建立前投 UV，并从真实模型画二值关键光角再用 `compile-keys` 编译。两种路径使用各自的输入契约。
 2. **按需挂艺术投影接受层**：单主光平涂皮肤受杂乱投影干扰时，用 `sdf-face` 的 `bind-cast-art` 在原 SDF 上游挂入默认零强度的接受层；鼻影面片支持同对象独立槽单独绑定 SDF。
 3. **整头与局部法向做体积辅助**：用 `toon-workflow surface-slot --normal` 为脸、眉、睫、发与附属物分别配参考方向与顶点权重，修饰平滑受光体积。
-4. **分清眼层、固定发影与单一受光高光**：用 `surface-slot` 的 `eye-create` 建深度一致的眼影平面与瞳孔高光小片；用 `hair-shadow-attach` 在动态色阶后正片叠底固定发影 B；用 `hair-map-attach` 和 `hair-map-mask-attach` 把遮罩高光融进同一受光权重并只着色一次，避免双亮带打架。需发束独立方向影形时，再评估 `toon-workflow sdf-hair`。
+4. **分清眼层、固有阴影无叠加融合、刘海影与 5.3 眉眼透发**：用 `surface-slot` 的 `eye-create` 建深度一致的眼影平面与瞳孔高光小片；固有阴影（头发/舌头）优先经 `Fixed Shadow Mask` 与光照阴影做 `min` 无叠加融合，避免黑上加黑；用 `hair-map-attach` / `hair-map-mask-attach` 合并单一受光高光；用 `toon-workflow eye-through`（或面板「一键添加 5.3 眉眼透发」）一键配置 Blender 5.3 单层实时 / 双层生产眉眼透发并同步 Pencil+ 4 双通道防穿帮描边。需发束独立方向影形时，再评估 `toon-workflow sdf-hair`。
 
-详见 [面部 SDF、头部法向与上下光检查](references/face-sdf-and-normals.md) 与 [头发高光、眼层与发束明暗](references/hair-and-eye-craft.md)。
+详见 [Blender 5.3 番剧级角色全链路实战方法论](references/blender53-anime-character-methodology.md)、[面部 SDF、头部法向与上下光检查](references/face-sdf-and-normals.md) 与 [头发高光、眼层与发束明暗](references/hair-and-eye-craft.md)。
 
 ## 第四步：设置二维描边、线色与镜头修形
 
@@ -106,6 +106,7 @@ $ctl = './blenderctl.ps1'
 
 ## 参考
 
+- [Blender 5.3 番剧级角色三渲二全链路实战方法论](references/blender53-anime-character-methodology.md)
 - [区域着色、风格组件与混合 PBR](references/shading-slots-and-styles.md)
 - [面部 SDF、头部法向与上下光检查](references/face-sdf-and-normals.md)
 - [头发高光、眼层与发束明暗](references/hair-and-eye-craft.md)

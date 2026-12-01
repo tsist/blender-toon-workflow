@@ -89,7 +89,7 @@ def _draw_shading(layout, context, _settings, advanced):
 
 
 def _draw_face(layout, context, _settings, advanced):
-    from . import eye_overlay_ui, face_ui, hair_map_ui, hair_sdf_ui, head_ui, lighting_53_ui, normal_ui, sdf_ui
+    from . import eye_overlay_ui, eye_through_ui, face_ui, hair_map_ui, hair_sdf_ui, head_ui, lighting_53_ui, normal_ui, sdf_ui
 
     if lighting_53_ui.TOON53_PT_lighting.poll(context):
         lighting = getattr(context.scene, lighting_53_ui.PROP)
@@ -104,12 +104,18 @@ def _draw_face(layout, context, _settings, advanced):
     row = layout.row(align=True)
     row.operator('toon_head.apply', text='应用整头法向')
     row.operator('toon_face.inspect_field', text='检查面影')
+    if hasattr(context.scene, eye_through_ui.PROP):
+        et = getattr(context.scene, eye_through_ui.PROP)
+        row = layout.row(align=True)
+        row.operator('toon53.eye_through_quick_setup', text='一键添加 5.3 眉眼透发', icon='SHADERFX')
+        row.prop(et, 'through_opacity', text='透发', slider=True)
     if advanced:
         if lighting_53_ui.TOON53_PT_lighting.poll(context):
             body = _section(layout, 'lighting', '主副光、眼睑与相机影形', 'face_sdf')
             if body is not None:
                 _panel_draw(body, context, lighting_53_ui.TOON53_PT_lighting)
         _module_sections(layout, context, 'face_sdf', (
+            ('eye_through_53', '眉眼透发（5.3 实时/双层与双通道描边）', eye_through_ui),
             ('sdf', '面部 SDF 贴图与影形', sdf_ui),
             ('direction_threshold', '方向阈值与面部字段', face_ui),
             ('head', '整头法向与部件管理', head_ui),

@@ -30,6 +30,7 @@ $ctl = './blenderctl.ps1'
 | `toon-workflow sdf-hair` | 头发 SDF 图集编译（`cyclic_v1`/`omni_v2`）、挂载、调节与卸载 |
 | `toon-workflow shot-look` | 漫画纸墨网点与前后景分区 `Look`、原生媒体对象列表与艺术线叠层设置 |
 | `toon-workflow lighting-author` | 主副光、场景/材质调色板、可关键帧影形控制器与面部法向联动修复 |
+| `toon-workflow eye-through` | Blender 5.3 眉眼透发（`detect`/`inspect`/`quick-setup`/`apply`/`update-opacity`/`remove`），支持单层实时与双层隔离并联动 Pencil+ 4 双通道防穿帮描边 |
 | `toon-workflow viewport-lines` | `PRESET` 线组、选择器、边源、线层级、材质线色、线模板、家族/样式集、修形方案与相机多层 EXR 输出 |
 | `toon-workflow brush-settings` | 笔刷精细字段补丁、草稿、接链、虚线、映射衰减与强度关键帧 |
 | `toon-workflow viewport-session` | 绑定已打开 Blender 视口，控制局部描边、笔刷/曲线草稿、影形控制点与作业提交/取消 |

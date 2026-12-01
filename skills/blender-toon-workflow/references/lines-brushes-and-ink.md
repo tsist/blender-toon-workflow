@@ -59,3 +59,12 @@
 
 - **管理渲染元素与相机线稿输出**：用 `viewport-lines` 的 `inspect-elements` / `manage-elements` 维护 `COLOR` 与 `DEPTH` 线通道（`ADD`/`COPY`/`UPDATE`/`REMOVE`/`UP`/`DOWN`/`SYNC_GROUPS`/`SELECT`）与显存预算（`element_budget_mb`）。用 `inspect-file-output` / `edit-file-output` / `render-file-output` 输出单帧或序列 PNG / 多层 EXR，或用 `render-camera`（支持 `saved_elements=true` 与 `saved_sequence=true`）按已保存相机直接出片供合成部门接线。
 - **导出平面矢量线稿**：需要 `EPS` 或 `AIEPS` 矢量线稿供平面排版或后期矢量加工时，用 `toon-workflow vector-output` 先运行 `inspect` 取 `expected_vector_sha256`，再按 `VIEW_LAYER`、`SCENE_LEGACY` 或 `IMAGE_NODE` 作用域执行 `edit`（`ADD`/`SELECT`/`UPDATE`/`REMOVE`/`UP`/`DOWN`）与 `export`。
+
+## 7. 透发双通道描边、边源避坑与 360° 零穿帮（5.3 实证）
+
+在带眉眼透发的角色上配置二维描边时，遵循以下四条实证铁律（详见 [Blender 5.3 番剧级角色全链路实战方法论](blender53-anime-character-methodology.md#六pencil-4toon_viewport_preview彩色融合与透发描边铁律)，亦可由 `toon-workflow eye-through` 自动完成）：
+
+1. **悬浮开放薄片（如眉毛，`sharp = 0`）禁用 `object` 路由**：启用 `object` 会触发 `source_routes.py` 的 `partition=True`/`object_parent`，裁掉约 90% 开放边只剩眉尾短杠；应关闭 `object`，仅在 `VISIBLE`/`HIDDEN` 开启 `outline(include_open=True)` + `smooth`。
+2. **显式锐边褶线薄片（如眼影，`sharp > 0`）仅留 `smooth` 路由**：同时关闭 `outline` 与 `object`，100% 根除外圈翻折面产生的杂黑点。
+3. **真双通道透发笔刷 + `amount = 0.0` 独立线色**：场景设 `visibility = 'BOTH'`，仅目标透发线组开 `hidden_enabled = True`（其余全部线组锁 `False`），为 `HIDDEN` 配更细、更淡、更浅的透发笔刷，并在 `line_material_colors` 将该目标材质 `amount` 设为 `0.0` 以保留 `VISIBLE`/`HIDDEN` 各自独立 RGB。
+4. **360° 背面与抬手遮脸 0% 穿帮遮罩**：用原生 `line_functions`（`mask_hidden_lines_of_targets = True`）将**除前发外的全部不透明材质**设为隐藏线遮罩，比单一前发 `draw_hidden_lines_of_targets` 兼具独立柔化笔刷与全视角零穿帮优势；新增/改组始终经由 `group_ui.change` / `wire_ui.apply_migration` 原子同步 `map_amounts_json` 与 `chain_controls_json`。

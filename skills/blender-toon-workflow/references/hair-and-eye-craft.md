@@ -47,13 +47,16 @@ HM（Hair Map）把发束明暗偏移放进 G 通道，在单白 `Sun` 受光门
 - **模式选择**：`cyclic_v1` 覆盖八个水平方位角，适合以水平转灯为主的镜头；`omni_v2` 额外纳入上下仰角与独立顶/底键（三张图集 `atlas0_name`、`atlas1_name`、`pole_atlas_name`），避免纯顶底光突变。
 - **UV 与距离尺度检查**：进入编译前先核对真实发束 UV 是否有重叠或过低像素密度，并统一共同的模型空间距离尺度，避免空岛大常量压过真实短距离造成整块横切帽带。检查时把完整长后发收进取景框，头肩裁切之外的发梢同样要过目。
 
-## 6. 程序化发丝、各向异性高光与刘海眼透（候选研究方向）
+## 6. Blender 5.3 实时眉眼透发（Eye-Through-Hair）与进阶发丝
 
-遇到「顺发丝细微色差」「随视角滑动的 Kajiya-Kay 横向亮带」或「透过刘海隐约透出眼睛」等进阶需求时，先用下表选最省力的成熟路径，有明确画面收益再做节点小样对照：
+Blender 5.3+ 已将「透过前发刘海读到眉毛/眼影/上睫毛」正式固化为插件内置双模式工作流（`eye_through_53.py` / `eye_through_ui.py` / `blenderctl toon-workflow eye-through`），详参 [Blender 5.3 番剧级角色全链路实战方法论](blender53-anime-character-methodology.md#五blender-53-眉眼透发eye-through-hair一键工作流)：
 
-| 画面需求 | 优先落地方案 | 进阶小样要点 |
+- **单视图层实时模式（`SINGLE_VL`，默认推荐）**：前发切 `surface_render_method = 'BLENDED'`（`use_transparency_overlap = False`, `use_transparent_shadow = False`），特征材质注入 `AOV_EyeThru_Color`（直连调色后 `BaseColor`，禁连 `ShaderToRGB(LightAccumulation)`）与头颅前向方位角门控 `AOV_EyeThru_Mask`，在 `scene.compositor_effects` 首位挂载 `Toon53_Effect_EyeThroughHair` 并开启视口实时合成器，同时自动同步 Pencil+ 4 双通道透发线与 360° 零穿帮遮罩。
+- **双视图层生产模式（`DUAL_VL`）**：保留前发 `DITHERED`，自动创建受管辅助视图层 `Toon53_EyeThru_Overlay` 排除前发集合并由同一 5.3 合成器效果叠合，支持一键互切与无损还原。
+
+| 画面需求 | 优先落地方案 | 进阶要点 |
 |---|---|---|
-| 高光跨束、暗面漏亮或形状不合参考 | 先修现有 R 遮罩、UV 落点与受光门控 | 保留既有材质骨架直接修正 |
-| 顺发束细微明暗与色差 | 建专用流向 UV（保护原颜色/R/B UV）加程序化条纹细节 | 先用方向色验证根梢与镜像手性，保留整头艺术法向大形 |
-| 随视角与光向滑动的发丝亮带 | 先试 `HEAD_BAND` 或 HM 遮罩高光 | 做 Kajiya-Kay 小样时定义稳定切向（头级轴或显式 UV flow），保持单一主高光所有者，有符号点积做连续三色过渡 |
-| 透过刘海读到眼睛 | 独立 View Layer / 遮挡遮罩交合成部门叠合 | 用含双眼、刘海与外部遮挡物的最小样例验证，只对指定刘海生效并核对眼线与预乘 Alpha |
+| 高光跨束、暗面漏亮或形状不合参考 | 先修现有 R 遮罩、UV 落点与受光门控 | 保留既有材质骨架直接修正；柱面周向天使环 `atan2(sx, sz)` 消除纯侧横斑 |
+| 固有阴影遇光照阴影叠成死黑斑块 | 在逐灯着色器用 `Fixed Shadow Mask` 与光照做 `min` 无叠加融合 | 令固有影与动态影融为统一纯色，避免二阶叠暗 |
+| 顺发束细微明暗与色差 | 建专用流向 UV（保护原颜色/R/B UV）加程序化条纹细节 | 先用方向色验证根梢与镜像手性，保留头骨随动 GN 艺术法向大形 |
+| 透过刘海读到眉眼与睫毛 | 一键调用 `toon53.eye_through_quick_setup` 或 `blenderctl toon-workflow eye-through` | 默认选 `SINGLE_VL` 实时模式 + `sync_pencil4=True`，需极端穿插深度隔离再切 `DUAL_VL` |
