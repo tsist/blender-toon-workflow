@@ -352,7 +352,8 @@ def render(scene, layer, output_directory, *, samples_per_axis=2,
                     for index, offset in enumerate(offsets):
                         progress('ART_LINE_SAMPLE', index=index, total=len(offsets), offset=offset)
                         J._shift_projection(scene.camera, scene, layer, baseline, offset, width, height)
-                        pixels, _, _ = J._line(scene, layer, progress)
+                        pixels, _, _ = J._line(scene, layer, progress,
+                                                  one_shot_authoritative=len(offsets) == 1)
                         if pixels.shape != line_sum.shape or not np.isfinite(pixels).all():
                             raise ValueError('Invalid independent artistic line sample')
                         line_sum += pixels

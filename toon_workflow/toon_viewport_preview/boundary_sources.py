@@ -89,6 +89,36 @@ def _digest(prefix, value):
     return prefix + hashlib.sha256(_canonical(value)).hexdigest()
 
 
+def _append_sources(parts, capture_id, mesh_index, ids, pairs, sides, kinds, bits,
+                    virtual, group_id, actual, channel, slot, domain, checkpoint):
+    """Encode the varying edge integer inside the original v1 JSON record."""
+    # Remove the closing array bracket/newline and the opening array bracket.
+    # All author strings still pass through the original JSON encoder.
+    prefix = _canonical([capture_id, mesh_index])[:-2] + b','
+    suffix = b',' + _canonical([group_id, actual, channel])[1:]
+    vertex_prefix = 'mesh:%d/vertex:' % mesh_index
+    constants = dict(mesh_index=mesh_index, group_id=group_id, slot=slot,
+                     actual_brush_id=actual, channel=channel, domain_id=domain['domain_id'],
+                     linker_domain=domain['linker_domain'])
+    for first in range(0, len(ids), 256):
+        checkpoint()
+        batch = slice(first, first + 256)
+        edges = ids[batch].tolist()
+        parts['source_id'].extend('bndsrc1-' + hashlib.sha256(
+            prefix + str(edge).encode('ascii') + suffix).hexdigest() for edge in edges)
+        parts['edge_index'].extend(edges)
+        for column, side in enumerate(('a', 'b')):
+            vertices = pairs[batch, column].tolist()
+            parts['vertex_' + side + '_index'].extend(vertices)
+            parts['endpoint_' + side + '_id'].extend(vertex_prefix + str(i) for i in vertices)
+        for name, value in constants.items():
+            parts[name].extend([value] * len(edges))
+        parts['source_kind'].extend(kinds[batch].tolist())
+        parts['category_bits'].extend(bits[batch].tolist())
+        parts['side'].extend(sides[ids[batch]].tolist())
+        parts['virtual_edge'].extend(virtual[batch].tolist())
+
+
 def linker_domain_key(group_id, actual_brush_id, channel, mesh_index):
     """Encode the caller-owned linker domain (group/actual/channel/mesh).
 
@@ -611,11 +641,51 @@ def _new_domain(group, actual, channel, mesh, domain_id):
     }
 
 
+def _weld_report(weld_requests):
+    if weld_requests is None:
+        weld_block = {
+            'status': 'UNKNOWN_NOT_SUPPLIED',
+            'executed': False,
+            'cross_mesh_merge': False,
+            'requests': [],
+        }
+    else:
+        requested = [row for row in weld_requests if row['requested']]
+        weld_block = {
+            'status': 'NOT_EXECUTED',
+            'executed': False,
+            'cross_mesh_merge': False,
+            'requested_count': len(requested),
+            'requests': weld_requests,
+        }
+    return weld_block
+
+
+def _source_projection(projection_profile):
+    report = {
+        'matrix': 'full MVP',
+        'pixel_origin': 'bottom-left',
+        'clipping_applied': False,
+        'strict_nonfinite_or_nonpositive_w': True,
+        'strict_positive_w_near_plane': projection_profile == 'strict',
+        'phase_not_patched_by_clip_length': True,
+    }
+    if projection_profile != 'strict':
+        report.update(profile=projection_profile, near_margin_recorded=True,
+                      near_clip_deferred_to_original_source_consumer=True)
+    return report
+
+
+def _source_selection(enabled_actuals):
+    return dict(enabled_actuals=sorted(enabled_actuals), ownership_assigned_before_actual_filter=True,
+                only_currently_consumed_channels_projected=True)
+
+
 def build_boundary_sources(*, meshes, frame, plan, settings, capture_id,
                            actual_registry=None, weld_requests=None,
                            legacy_chain_parameters=None,
                            include_linker_sources=True, checkpoint=lambda: None,
-                           enabled_actuals=None, projection_profile='strict'):
+                           enabled_actuals=None, projection_profile='strict', _captured_rows=None, _collect_device=None):
     """Return unclipped source/domain tables; never link or solve new phase.
 
     ``legacy_chain_parameters`` is an injected callable with the original
@@ -645,7 +715,15 @@ def build_boundary_sources(*, meshes, frame, plan, settings, capture_id,
               'enabled_actuals must be an explicit actual-ID collection or None')
         enabled_actuals = frozenset(_text(actual, 'enabled actual') for actual in enabled_actuals)
     frame = _normalize_frame(frame)
-    mesh_rows = _normalize_mesh_rows(meshes)
+    # A chain job can contain several authored Lines over exactly one pose.
+    # Keep validation for all external callers and share it only in that job.
+    if _captured_rows is None:
+        mesh_rows = _normalize_mesh_rows(meshes)
+    elif _captured_rows.get('input') is meshes:
+        mesh_rows = _captured_rows['rows']
+    else:
+        mesh_rows = _normalize_mesh_rows(meshes)
+        _captured_rows.update(input=meshes, rows=mesh_rows)
     groups, plan = _normalize_groups(plan)
     plan_settings = _normalize_plan_settings(plan)
     runtime_settings = _normalize_runtime_settings(settings)
@@ -797,6 +875,11 @@ def build_boundary_sources(*, meshes, frame, plan, settings, capture_id,
                     if ((selection is None and not enabled)
                             or runtime_settings['visibility'] not in (channel, 'BOTH')):
                         continue
+                    if _collect_device is not None:
+                        _collect_device(mesh, group, actual, slot, channel, ids, pairs, world,
+                                        pixel, clip_w, near_margin, supports, corners,
+                                        source_kinds, category_bits, sides[ids], virtual)
+                        continue
                     domain_id = _digest('bnddom1-', [
                         capture_id, mesh['mesh_index'], group['id'], actual, channel,
                     ])
@@ -809,31 +892,9 @@ def build_boundary_sources(*, meshes, frame, plan, settings, capture_id,
                           'internal domain identity collision')
                     start = len(source_parts['source_id'])
                     count = len(ids)
-                    for local, edge_id in enumerate(ids):
-                        if local % 256 == 0:checkpoint()
-                        source_id = _digest('bndsrc1-', [
-                            capture_id, mesh['mesh_index'], int(edge_id),
-                            group['id'], actual, channel,
-                        ])
-                        source_parts['source_id'].append(source_id)
-                        source_parts['mesh_index'].append(mesh['mesh_index'])
-                        source_parts['edge_index'].append(int(edge_id))
-                        source_parts['vertex_a_index'].append(int(pairs[local, 0]))
-                        source_parts['vertex_b_index'].append(int(pairs[local, 1]))
-                        source_parts['endpoint_a_id'].append(
-                            'mesh:%d/vertex:%d' % (mesh['mesh_index'], int(pairs[local, 0])))
-                        source_parts['endpoint_b_id'].append(
-                            'mesh:%d/vertex:%d' % (mesh['mesh_index'], int(pairs[local, 1])))
-                        source_parts['group_id'].append(group['id'])
-                        source_parts['slot'].append(slot)
-                        source_parts['actual_brush_id'].append(actual)
-                        source_parts['channel'].append(channel)
-                        source_parts['source_kind'].append(int(source_kinds[local]))
-                        source_parts['category_bits'].append(int(category_bits[local]))
-                        source_parts['side'].append(int(sides[edge_id]))
-                        source_parts['virtual_edge'].append(bool(virtual[local]))
-                        source_parts['domain_id'].append(domain_id)
-                        source_parts['linker_domain'].append(domain['linker_domain'])
+                    _append_sources(source_parts, capture_id, mesh['mesh_index'], ids, pairs,
+                                    sides, source_kinds, category_bits, virtual, group['id'],
+                                    actual, channel, slot, domain, checkpoint)
                     source_parts['world'].append(world)
                     source_parts['projected_pixel'].append(pixel)
                     source_parts['clip_w'].append(clip_w)
@@ -887,6 +948,11 @@ def build_boundary_sources(*, meshes, frame, plan, settings, capture_id,
                         if value not in usage[field]:
                             usage[field].append(value)
                     usage['source_records'] += count
+
+    if _collect_device is not None:
+        return dict(group_count=len(groups), weld=_weld_report(weld_requests),
+                    projection=_source_projection(projection_profile),
+                    source_selection=_source_selection(enabled_actuals))
 
     def concat(name, dtype=None):
         parts = source_parts[name]
@@ -1035,19 +1101,19 @@ def build_boundary_sources(*, meshes, frame, plan, settings, capture_id,
         endpoint_geometry = {}
         linker_sources = []
         for index in range(count):
-            source_id = str(sources['source_id'][index])
+            if index % 256 == 0:
+                checkpoint()
+                xy_batch = sources['projected_pixel'][index:index + 256].tolist()
+                w_batch = sources['clip_w'][index:index + 256].tolist()
+            local = index % 256
+            source_id = source_parts['source_id'][index]
             endpoint_ids = [
-                str(sources['endpoint_a_id'][index]),
-                str(sources['endpoint_b_id'][index]),
+                source_parts['endpoint_a_id'][index],
+                source_parts['endpoint_b_id'][index],
             ]
-            xy = [
-                [float(sources['projected_pixel'][index, end, 0]),
-                 float(sources['projected_pixel'][index, end, 1])]
-                for end in (0, 1)
-            ]
-            w = [float(sources['clip_w'][index, 0]),
-                 float(sources['clip_w'][index, 1])]
-            domain = str(sources['linker_domain'][index])
+            xy = xy_batch[local]
+            w = w_batch[local]
+            domain = source_parts['linker_domain'][index]
             _text(source_id, 'linker source source_id')
             _text(domain, 'linker source domain')
             _need(len(source_id) <= LINKER_MAX_IDENTIFIER_LENGTH
@@ -1065,11 +1131,11 @@ def build_boundary_sources(*, meshes, frame, plan, settings, capture_id,
                   'linker source domain is absent from the domain table')
             domain_row = domain_by_linker[domain]
             _need(
-                domain_row['mesh_index'] == int(sources['mesh_index'][index])
-                and domain_row['group_id'] == str(sources['group_id'][index])
+                domain_row['mesh_index'] == source_parts['mesh_index'][index]
+                and domain_row['group_id'] == source_parts['group_id'][index]
                 and domain_row['actual_brush_id']
-                == str(sources['actual_brush_id'][index])
-                and domain_row['channel'] == str(sources['channel'][index]),
+                == source_parts['actual_brush_id'][index]
+                and domain_row['channel'] == source_parts['channel'][index],
                 'linker domain fields disagree with its full source record',
             )
             for end, endpoint_id in enumerate(endpoint_ids):
@@ -1250,22 +1316,7 @@ def build_boundary_sources(*, meshes, frame, plan, settings, capture_id,
         'linker': linker_meta,
         'style_reference': style_reference,
     }
-    if weld_requests is None:
-        weld_block = {
-            'status': 'UNKNOWN_NOT_SUPPLIED',
-            'executed': False,
-            'cross_mesh_merge': False,
-            'requests': [],
-        }
-    else:
-        requested = [row for row in weld_requests if row['requested']]
-        weld_block = {
-            'status': 'NOT_EXECUTED',
-            'executed': False,
-            'cross_mesh_merge': False,
-            'requested_count': len(requested),
-            'requests': weld_requests,
-        }
+    weld_block = _weld_report(weld_requests)
     qualification = {
         'native_equivalent': False,
         'scope': 'captured unclipped boundary source records only',
@@ -1283,14 +1334,7 @@ def build_boundary_sources(*, meshes, frame, plan, settings, capture_id,
         'raster_max_bucket_merged': False,
         'source_text_executed': False,
         'blender_or_gpu_called': False,
-        'projection': {
-            'matrix': 'full MVP',
-            'pixel_origin': 'bottom-left',
-            'clipping_applied': False,
-            'strict_nonfinite_or_nonpositive_w': True,
-            'strict_positive_w_near_plane': projection_profile == 'strict',
-            'phase_not_patched_by_clip_length': True,
-        },
+        'projection': _source_projection(projection_profile),
         'legacy_chain_phase': {
             'computed': legacy_computed,
             'function': 'injected strokes.chain_parameters' if legacy_computed
@@ -1312,16 +1356,8 @@ def build_boundary_sources(*, meshes, frame, plan, settings, capture_id,
         },
         'style_reference': style_reference,
     }
-    if projection_profile != 'strict':
-        qualification['projection']['profile'] = projection_profile
-        qualification['projection']['near_margin_recorded'] = True
-        qualification['projection']['near_clip_deferred_to_original_source_consumer'] = True
     if enabled_actuals is not None:
-        qualification['source_selection'] = {
-            'enabled_actuals': sorted(enabled_actuals),
-            'ownership_assigned_before_actual_filter': True,
-            'only_currently_consumed_channels_projected': True,
-        }
+        qualification['source_selection'] = _source_selection(enabled_actuals)
     result = {
         'schema': SCHEMA,
         'source_schema': SOURCE_SCHEMA,

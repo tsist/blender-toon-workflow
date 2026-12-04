@@ -10,7 +10,6 @@
 
 本地依据：0.46的16格发现225/270+30眼下横向亮带；固定225+30三态确认旧共享D本身带横带。新RAM四图中270侧光仍保侧颊纵向亮区，225回原LRUD，不能仅以全脸变暗判为修复。具体生产、控制、冷开/正式Combined/白底Line和最终采用资格以`work/audit/<batch>/`为准，不授连续整球、其它角色、多灯、Cycles或完整风格家族。C0不代签影界速度。
 
-
 ## 0.46：连续方向面影（开发候选）
 
 同一工作台新增显式`DIRECTION_CONTINUITY`，使用FTv4/FSv5；原DIRECTION_KEYS/FTv3/FSv4保持原规则，不自动迁移。当前固定覆盖key8/key11，其它upper仍为既有作者来源，不能称全部方向均已独立制作。具体资格以`work/audit/<batch>//`的最终回执为准。
@@ -40,8 +39,6 @@
 本批已完成精确包最小运行与角色工作副本迁移，最终冷开/实图/正式Combined和白底Line资格以[本批证据](../../work/audit/<batch>/)为准。finite/uniform与哈希保持不代签任意病态参考矩阵的数值精度，也不代签连续整球、多灯、其它角色或完整风格家族。以下v2/v3文字保留为原模式与历史证据。
 
 适用：统一 Toon Workflow 的开发候选、Blender 5.2，核验日期2026-11-14。新方向载体为 `toon-face-threshold.v2`，新读者为 `toon-face-sdf-shader.v3`。旧默认仍是水平左右模式，不会自动升级已有工程。
-
-本轮方向核心、爱音角色独立上下UV/图像及32组实际光照/机位、cold和正式公共run/inspect已通过限定验收，证据见[本批交付](../../work/audit/<batch>/)。父线程实际看过Combined/白底Line，鼻嘴线及原绘制/锐边/像素线宽保留。全角连续艺术、其它角色和多灯仍未授予资格；本页接口说明不替代具体画面验收。
 
 **实际UV决定来源结构。** bundle-v001曾试验单RGB共UV；真实角色回填发现8643个矛盾texel后已否决。当前v3保留原水平Image/UV，新增独立vertical Image/UV（G上/B下）。证据见本批 `author/skin-OLD-UV-CONFLICT.json`。方向数学与UV可承载性分别判断，不能凭旧核心检查继承角色UV资格。
 
@@ -150,7 +147,6 @@ FS.bind(
 
 [MingToon作者面部SDF文档](https://studioraming.github.io/mingtoon-docs/en/guides/face-sdf)明确区分左右上下作者通道及单通道镜像的纵向限制，并提示实际UV匹配。其公开设计支持本项目补足上下作者维度；本项目的polar公式、RGB布局和固定前后sin-cone是本地实现取舍，不宣称与该产品内部算法相同。没有复制其代码/贴图，也不引入其商业产品或运行依赖。原文阅读边界见[来源记录](../../work/audit/<batch>/)。
 
-
 ## 后续实图判决：共同端点仍未默认采用
 
 原生7角密采已证伪gated恢复原T的艺术：85°鼻下块、87.5°双点回流，W/hit与数学C0资格保留，艺术拒绝。新共同距离端点让top键也参与作者混合：`S=(1-Wupper-Wtop)T+(Wupper+Wtop)phase+WupperDupper+WtopDtop`；在全作者锥内旧T系数为0，不调W/phase/softness。Dtop从同一模型边界向外延拓，距离不截断，E=.5+.5*d/640、解码(2E-1)*8=d/80，不用常量全亮哨兵。
@@ -158,7 +154,6 @@ FS.bind(
 新九角已由原生attribute驱动并实际看图/EXR回读：85/87.5/89未见旧岛回流；55/305+30与0+60对原源像素exact，局部坐标exact，Wupper/Wtop最大oracle误差约6.06e-7。**纯顶90下颌/颈部180像素被提亮，最大差.385986328125，故仍partial_NOT_ADOPTED_default。** 这不是前版2px浮点差，也不是已确认的艺术改进。源、默认0.44.2、旧图/UV均不替换；没有生产blend、profile/freeze/UI/CLI或正式Line交付。
 
 先复用原顶光实际下颌/颈部影形确定作者范围：顶光不等于所有正mix表面全亮。模型外延拓可消除一类回流，但不能代签面部、下颌和颈部的分工；不能继续扫平移量/cap/W/softness。实际图像、残余问题与正式接入前置见 `work/audit/<batch>/`、SIGNED-ENDPOINT-COMPARISON.png、TOP90-JAW-NECK-CROP.png和native-endpoint-preview-v001/VERIFIED-REPORT.json。
-
 
 ## 2026-11-14 最新限定结果：原顶光源响应保护
 

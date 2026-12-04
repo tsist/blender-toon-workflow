@@ -16,32 +16,50 @@ from . import brush_engine,brush_gpu
 _LINE_BATCH_PRIMITIVES = 65536
 
 
-def _line_batch(shader, layer, alpha_ids, matrix, first, end):
-    points = np.asarray(layer['world'][first:end], np.float32)
-    clipw = points @ np.asarray(matrix, np.float32)[3, :3] + float(matrix[3][3])
-    worlds = np.concatenate((points, clipw[:, :, None]), axis=2)
-    p = layer['projected'][first:end]
-    rgb=layer.get('rgb_endpoints')
-    if rgb is None:rgb=np.tile(np.asarray(layer['color'],np.float32),(len(layer['world']),2,1))
-    corners = np.array([[0,-1],[1,-1],[1,1],[0,-1],[1,1],[0,1]], np.float32)
-    return batch_for_shader(shader, 'TRIS', {
-        'corner': np.tile(corners, (len(p), 1)),
-        'first': np.repeat(p[:,0], 6, axis=0), 'last': np.repeat(p[:,1], 6, axis=0),
-        'support_ids': np.repeat(layer['supports'][first:end], 6, axis=0),
-        'world_first': np.repeat(worlds[:,0], 6, axis=0), 'world_last': np.repeat(worlds[:,1], 6, axis=0),
-        'endpoint_width': np.repeat(layer['widths'][first:end], 6, axis=0),
-        'endpoint_alpha': np.repeat(layer['alphas'][first:end], 6, axis=0),
-        'source_alpha_id': np.repeat(alpha_ids[first:end], 6),
-        'rgb_first':np.repeat(rgb[first:end,0],6,axis=0),
-        'rgb_last':np.repeat(rgb[first:end,1],6,axis=0),
-        'line_function_policy':np.repeat(layer.get('line_function_policy',np.full(len(layer['world']),-1,np.float32))[first:end],6),
-        'source_preclassified':np.repeat(layer.get('preclassified',np.zeros(len(layer['world']),bool))[first:end],6).astype(np.float32),
-        'brush_effect_id':np.repeat(np.arange(first,end,dtype=np.float32) if 'brush_effect_rows' in layer else np.full(end-first,-1,np.float32),6)})
+def _line_records(layer, alpha_ids, matrix, first, end, extra):
+    """One GPU record per source primitive, in the original draw order."""
+    take = slice(first, end)
+    count = end - first
+    # Let small layers use small textures. Eight texels per instance divide
+    # every full row evenly, so one instance never straddles a texture row.
+    stride = 8 + len(extra)
+    per_row = min(count, 2048 // stride)
+    width = per_row * stride
+    height = (count + per_row - 1) // per_row
+    storage = np.zeros((height, width, 4), np.float32)
+    rows = storage.reshape(-1, stride, 4)[:count]
+    rows[:, :2, :3] = layer['projected'][take]
+    rows[:, 0, 3] = alpha_ids[take]
+    if 'preclassified' in layer:
+        rows[:, 1, 3] = layer['preclassified'][take]
+    points = np.asarray(layer['world'][take], np.float32)
+    rows[:, 2:4, :3] = points
+    rows[:, 2:4, 3] = points @ np.asarray(matrix, np.float32)[3, :3] + float(matrix[3][3])
+    rows[:, 4, :2] = layer['supports'][take]
+    rows[:, 4, 2:] = layer['widths'][take]
+    rows[:, 5, :2] = layer['alphas'][take]
+    rows[:, 5, 2] = layer['line_function_policy'][take] if 'line_function_policy' in layer else -1
+    rows[:, 5, 3] = np.arange(first, end, dtype=np.float32) if 'brush_effect_rows' in layer else -1
+    rows[:, 6:8, :3] = layer['rgb_endpoints'][take] if 'rgb_endpoints' in layer else layer['color']
+    for index, column in enumerate(extra, 8):
+        rows[:, index, :column.shape[1]] = column
+    texture = gpu.types.GPUTexture((width, height), format='RGBA32F',
+                                   data=gpu.types.Buffer('FLOAT', storage.shape, storage))
+    texture.filter_mode(False)
+    return texture
 
-def _shader(inputs, constants, vertex, fragment, interface=None, samplers=(), depth_write=False):
+def _shader(inputs, constants, vertex, fragment, interface=None, samplers=(), depth_write=False, camera_block=False):
     info=gpu.types.GPUShaderCreateInfo()
     for index,(kind,name) in enumerate(inputs):info.vertex_in(index,kind,name)
     for kind,name in constants:info.push_constant(kind,name)
+    if camera_block:
+        info.typedef_source('struct ToonLineCamera { mat4 inverseMvp; vec4 rayCamera; vec4 rayForward; vec4 depthAxis; vec4 depthRange; };')
+        info.uniform_buf(0, 'ToonLineCamera', 'cameraData')
+        # The shared fragment modules refer to these camera fields by name.
+        fields = ('inverseMvp', 'rayCamera', 'rayForward', 'depthAxis', 'depthRange')
+        aliases = ''.join(f'#define {field} cameraData.{field}\n' for field in fields)
+        vertex = aliases + vertex
+        fragment = aliases + fragment
     for index,name in enumerate(samplers):info.sampler(index,'FLOAT_2D',name)
     if interface:
         stage=gpu.types.GPUStageInterfaceInfo('toon_preview_interface')
@@ -66,21 +84,55 @@ def _gpu_state(width,height):
 
 
 class Renderer:
+    line_fields = ()
+    coverage_profiles = PROFILES
+    layer_coverage = staticmethod(coverage_options)
+    build_line_shader = staticmethod(_shader)
+
+    def extra_columns(self, layer, first, end):
+        return ()
+
+    def prepare_line_layers(self, geometry, layers):
+        return layers
+
+    def bind_line_samplers(self, shader):
+        pass
+
     def __init__(self):
-        self.line_shader=_shader(
-            [('VEC2','corner'),('VEC3','first'),('VEC3','last'),('VEC2','support_ids'),
-             ('VEC4','world_first'),('VEC4','world_last'),('VEC2','endpoint_width'),('VEC2','endpoint_alpha'),('FLOAT','source_alpha_id'),('FLOAT','source_preclassified'),('VEC3','rgb_first'),('VEC3','rgb_last'),('FLOAT','line_function_policy'),('FLOAT','brush_effect_id')],
-            [('MAT4','inverseMvp'),('VEC4','rayCamera'),('VEC4','rayForward'),('VEC4','viewport'),
-             ('VEC4','strokeCoverage'),('VEC4','depthAxis'),('VEC4','depthRange')],
-            '''#define size viewport.xy
+        components = {'VEC2': 'xy', 'VEC4': 'xyzw'}
+        stride = 8 + len(self.line_fields)
+        load_fields = '\n'.join(
+            f'{name}=texelFetch(linePrimitives,start+ivec2({index},0),0).{components[kind]};'
+            for index, (kind, name) in enumerate(self.line_fields, 8))
+        self.compact_brush=brush_engine.compact_raster_enabled()
+        constants=[('VEC4','viewport'),('VEC4','strokeCoverage')]
+        brush_define=''
+        if self.compact_brush:
+            constants.append(('INT','brushCompact'))
+            brush_define='#define TOON_COMPACT_BRUSH\n'
+        self.line_shader=self.build_line_shader(
+            [('VEC2','corner')],
+            constants,
+            brush_define+'''#define size viewport.xy
             '''+brush_gpu.COMMON+'''
             void main(){
-                a=first;b=last;supports=support_ids;
-                wa=world_first;wb=world_last;widths=endpoint_width;alphas=endpoint_alpha;
-                alphaSourceId=source_alpha_id;
-                rgbA=rgb_first;rgbB=rgb_last;alphaPolicy=line_function_policy;
-                preclassifiedFlag=source_preclassified;
-                brushEffectId=brush_effect_id;
+                int base=gl_InstanceID*'''+str(stride)+''';
+                int rowWidth=textureSize(linePrimitives,0).x;
+                ivec2 start=ivec2(base%rowWidth,base/rowWidth);
+                vec4 firstRecord=texelFetch(linePrimitives,start,0);
+                vec4 lastRecord=texelFetch(linePrimitives,start+ivec2(1,0),0);
+                vec3 first=firstRecord.xyz,last=lastRecord.xyz;
+                a=first;b=last;
+                alphaSourceId=firstRecord.w;preclassifiedFlag=lastRecord.w;
+                wa=texelFetch(linePrimitives,start+ivec2(2,0),0);
+                wb=texelFetch(linePrimitives,start+ivec2(3,0),0);
+                vec4 supportWidth=texelFetch(linePrimitives,start+ivec2(4,0),0);
+                vec4 alphaFlags=texelFetch(linePrimitives,start+ivec2(5,0),0);
+                supports=supportWidth.xy;widths=supportWidth.zw;
+                alphas=alphaFlags.xy;alphaPolicy=alphaFlags.z;brushEffectId=alphaFlags.w;
+                rgbA=texelFetch(linePrimitives,start+ivec2(6,0),0).xyz;
+                rgbB=texelFetch(linePrimitives,start+ivec2(7,0),0).xyz;
+                '''+load_fields+'''
                 vec2 d=last.xy-first.xy;float l=length(d);
                 vec2 tangent=l>0.0?d/l:vec2(1.0,0.0);
                 vec2 normal=vec2(-tangent.y,tangent.x);
@@ -97,7 +149,7 @@ class Renderer:
                     tangent*(corner.x*2.0-1.0)*radius+normal*corner.y*radius;
                 gl_Position=vec4(p/size*2.0-1.0,0.0,1.0);
             }''',
-            '''#define size viewport.xy
+            brush_define+'''#define size viewport.xy
             #define visibility int(viewport.z)
             #define nodeCount int(viewport.w)
             '''+VISIBILITY_GLSL+source_alpha.GLSL+brush_gpu.FRAGMENT+'''void main(){
@@ -166,8 +218,10 @@ class Renderer:
                 fragColor=vec4(rgb*alpha,alpha);
             }''',
             [('VEC3','a'),('VEC3','b'),('VEC2','supports'),('VEC4','wa'),('VEC4','wb'),
-             ('VEC2','widths'),('VEC2','alphas'),('FLOAT','alphaSourceId'),('FLOAT','preclassifiedFlag'),('VEC3','rgbA'),('VEC3','rgbB'),('FLOAT','alphaPolicy'),('FLOAT','brushEffectId')],
-            ['triangleWorld','bvhNodes','sourceAlphaReferences','sourceAlphaKnots','lineFunctionPolicies','brushEffectRecords','brushEffectPixels'],depth_write=True)
+             ('VEC2','widths'),('VEC2','alphas'),('FLOAT','alphaSourceId'),('FLOAT','preclassifiedFlag'),('VEC3','rgbA'),('VEC3','rgbB'),('FLOAT','alphaPolicy'),('FLOAT','brushEffectId'),*self.line_fields],
+            ['triangleWorld','bvhNodes','sourceAlphaReferences','sourceAlphaKnots','lineFunctionPolicies','brushEffectRecords','brushEffectPixels','linePrimitives'],depth_write=True,camera_block=True)
+        self.stroke_quad = batch_for_shader(self.line_shader, 'TRIS', {'corner':
+            [(0,-1),(1,-1),(1,1),(0,-1),(1,1),(0,1)]})
         self.display_shader=_shader([('VEC2','position')],
             [('VEC2','size'),('VEC2','origin'),('INT','background'),('VEC4','backgroundColor')],
             'void main(){gl_Position=vec4(position,0.0,1.0);}',
@@ -216,6 +270,7 @@ class Renderer:
         self.channel_color=self.channel_fb=None
         self.scratch_colors=self.scratch_fbs=None
         self.geometry_owner=None
+        self._median_visibility=None
         self.triangle_world=self.bvh_nodes=None
         self.node_count=0
         self.alpha_references_texture=self.alpha_knots_texture=None
@@ -235,10 +290,21 @@ class Renderer:
 
     def bind_geometry_steps(self,geometry):
         if self.geometry_owner is geometry:return
+        # A verified same-view width edit can retain these exact two BVH
+        # arrays while painting with freshly evaluated UVs on a new capture.
+        tables=getattr(geometry,'visibility_bvh',None)
+        if tables is not None and tables is getattr(self.geometry_owner,'visibility_bvh',None):
+            self.geometry_owner=geometry
+            return
+        prefetch=getattr(self,'_median_visibility',None)
+        if tables is None and prefetch is not None:
+            tables=yield from prefetch.take_steps(geometry)
+            if tables is not None:
+                geometry.visibility_bvh=tables
         if not hasattr(geometry,'visibility_bvh'):
-            geometry.visibility_bvh=yield from build_bvh_steps(geometry.meshes)
+            geometry.visibility_bvh=yield from build_bvh_steps(
+                geometry.meshes, refit_cache=getattr(geometry, 'visibility_refit_cache', None))
         nodes,triangles=geometry.visibility_bvh
-        self.node_count=len(nodes)//2
         def texture(rows):
             width=2048;height=max(1,(len(rows)+width-1)//width)
             values=np.zeros((height*width,4),np.float32);values[:len(rows)]=rows
@@ -246,10 +312,21 @@ class Renderer:
             result=gpu.types.GPUTexture((width,height),format='RGBA32F',data=buffer)
             result.filter_mode(False)
             return result
-        self.triangle_world=texture(triangles)
-        yield dict(stage='visibility-upload',table='triangles')
-        self.bvh_nodes=texture(nodes)
-        yield dict(stage='visibility-upload',table='nodes')
+        if prefetch is None:
+            self.node_count=len(nodes)//2
+            self.triangle_world=texture(triangles)
+            yield dict(stage='visibility-upload',table='triangles')
+            self.bvh_nodes=texture(nodes)
+            yield dict(stage='visibility-upload',table='nodes')
+        else:
+            # An interrupted upload must leave the previous owner and both tables paired.
+            triangle_world=texture(triangles)
+            yield dict(stage='visibility-upload',table='triangles')
+            bvh_nodes=texture(nodes)
+            yield dict(stage='visibility-upload',table='nodes')
+            self.triangle_world=triangle_world
+            self.bvh_nodes=bvh_nodes
+            self.node_count=len(nodes)//2
         self.geometry_owner=geometry
 
     def resize(self,width,height,*,high_precision=False):
@@ -333,6 +410,13 @@ class Renderer:
         if perspective:
             homogeneous_eye=inverse64[:,2]
             eye=homogeneous_eye[:3]/homogeneous_eye[3]
+        camera_values = np.empty((8, 4), np.float32)
+        camera_values[:4] = np.asarray(matrix.inverted(), np.float32).T
+        camera_values[4] = (*eye, float(perspective))
+        camera_values[5] = (*forward, 0.0)
+        camera_values[6] = depth_axis
+        camera_values[7] = depth_range
+        camera_buffer = gpu.types.GPUUniformBuf(gpu.types.Buffer('FLOAT', camera_values.shape, camera_values))
         if layers is None:
             if world is None:
                 # Analytic fixtures only; product passes source world endpoints.
@@ -350,7 +434,8 @@ class Renderer:
         from . import holdout,line_functions
         if holdout.active(geometry) and not any('line_function_table' in layer for layer in layers):
             layers=line_functions.apply(geometry,None,layers)
-        checked=[(layer,dict(**coverage_options(layer),**sampling_options(layer))) for layer in layers]
+        layers = self.prepare_line_layers(geometry, layers)
+        checked=[(layer,dict(**self.layer_coverage(layer),**sampling_options(layer))) for layer in layers]
         for layer,_ in checked:
             if 'preclassified' in layer:
                 flags=np.asarray(layer['preclassified'])
@@ -379,12 +464,19 @@ class Renderer:
                     gpu.state.viewport_set(0,0,width,height);self.channel_fb.clear(color=(0,0,0,0))
             for layer,coverage in selected:
                 if not len(layer['projected']):continue
-                effect_records,effect_pixels=brush_engine.pack(layer)
+                if self.compact_brush:
+                    effect_records,effect_pixels,compact_layer=brush_engine.pack_for_raster(layer)
+                else:
+                    effect_records,effect_pixels=brush_engine.pack(layer)
                 effect_records_texture=self._alpha_texture(effect_records)
                 effect_pixels_texture=self._alpha_texture(effect_pixels)
                 function_texture=self._alpha_texture(layer.get('line_function_table',np.zeros((1,4),np.float32)))
                 p=layer['projected']
                 samples=coverage['samples_per_axis'];resolved=self.layer_color
+                # Reuse up to 32 MiB within one layer. Larger layers stream
+                # their batches, and cancellation drops the generator locals.
+                record_bytes = (8 + len(self.line_fields)) * 16
+                cached = {} if samples > 1 and (len(p) + 256) * record_bytes <= 32 * 1024**2 else None
                 for index in range(samples*samples):
                     offset=((index%samples+.5)/samples-.5,(index//samples+.5)/samples-.5)
                     with _gpu_state(width,height):
@@ -394,7 +486,12 @@ class Renderer:
                             gpu.state.blend_set('NONE');self.layer_fb.clear(color=(0,0,0,0),depth=1)
                     for first in range(0,len(p),_LINE_BATCH_PRIMITIVES):
                         end=min(first+_LINE_BATCH_PRIMITIVES,len(p))
-                        batch=_line_batch(self.line_shader,layer,alpha_by_layer[id(layer)],matrix,first,end)
+                        records = cached.get(first) if cached is not None else None
+                        if records is None:
+                            records = _line_records(layer,alpha_by_layer[id(layer)],matrix,first,end,
+                                                    self.extra_columns(layer, first, end))
+                            if cached is not None:
+                                cached[first] = records
                         yield dict(stage='gpu-batch',primitives=end-first,primitives_done=end,
                                    primitives_total=len(p),channel=channel)
                         with _gpu_state(width,height):
@@ -403,24 +500,26 @@ class Renderer:
                             gpu.state.depth_mask_set(True);gpu.state.depth_test_set('LESS_EQUAL')
                             gpu.state.blend_set('NONE')
                             shader=self.line_shader;shader.bind()
-                            shader.uniform_float('inverseMvp',matrix.inverted())
-                            shader.uniform_float('rayCamera',(*eye,float(perspective)))
-                            shader.uniform_float('rayForward',(*forward,0.0))
-                            shader.uniform_float('depthAxis',depth_axis)
-                            shader.uniform_float('depthRange',depth_range)
+                            shader.uniform_block('cameraData', camera_buffer)
                             shader.uniform_float('viewport',(width,height,{'VISIBLE':0,'HIDDEN':1,'BOTH':2}[layer['visibility']],self.node_count))
-                            shader.uniform_float('strokeCoverage',(PROFILES.index(coverage['coverage_profile']),coverage['feather_px'],*offset))
+                            shader.uniform_float('strokeCoverage',(self.coverage_profiles.index(coverage['coverage_profile']),coverage['feather_px'],*offset))
                             shader.uniform_sampler('triangleWorld',self.triangle_world)
                             shader.uniform_sampler('sourceAlphaReferences',self.alpha_references_texture)
                             shader.uniform_sampler('sourceAlphaKnots',self.alpha_knots_texture)
+                            if self.compact_brush:
+                                shader.uniform_int('brushCompact',int(compact_layer))
                             shader.uniform_sampler('brushEffectRecords',effect_records_texture)
                             shader.uniform_sampler('brushEffectPixels',effect_pixels_texture)
                             shader.uniform_sampler('lineFunctionPolicies',function_texture)
-                            shader.uniform_sampler('bvhNodes',self.bvh_nodes);batch.draw(shader)
-                        batch=None
+                            shader.uniform_sampler('bvhNodes',self.bvh_nodes)
+                            shader.uniform_sampler('linePrimitives',records)
+                            self.bind_line_samplers(shader)
+                            self.stroke_quad.draw_instanced(shader, instance_count=end-first)
+                        records=None
                     with _gpu_state(width,height):
                         if samples>1:resolved=self._resolve_sample(index,samples)
                     yield dict(stage='gpu-sample',sample=index+1,samples=samples*samples,channel=channel)
+                cached=None
                 with _gpu_state(width,height):
                     with self.channel_fb.bind():
                         gpu.state.viewport_set(0,0,width,height)

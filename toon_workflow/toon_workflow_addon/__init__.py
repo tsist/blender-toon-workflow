@@ -37,11 +37,13 @@ def _components():
             ('omni_preview_ui',omni_preview_ui,omni_preview_ui.register,omni_preview_ui.unregister),
             ('pencil_ui',pencil_ui,pencil_ui.install,pencil_ui.uninstall)]
     if is_supported_host(bpy.app.version):
-        from . import eye_through_ui, lighting_53_ui
+        from . import eye_through_ui, lighting_53_ui, preset_library_ui
         parts.append(('lighting_53_ui', lighting_53_ui,
                       lambda: lighting_53_ui.register(include_panel=False), lighting_53_ui.unregister))
         parts.append(('eye_through_ui', eye_through_ui,
                       eye_through_ui.register, eye_through_ui.unregister))
+        parts.append(('preset_library_ui', preset_library_ui,
+                      preset_library_ui.register, preset_library_ui.unregister))
     return parts
 
 

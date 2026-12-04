@@ -4,7 +4,6 @@
 Caller supplies explicit screen pixels and domain identity. This module does not
 import or modify the v1 policy, perform welding, clipping, or infer native rules.
 """
-import copy
 import hashlib
 import json
 import math
@@ -25,6 +24,8 @@ def _need(condition, message):
 def _text(value):
     _need(type(value) is str and 0 < len(value) <= MAX_IDENTIFIER_LENGTH,
           'identifier must be a nonempty string of at most 256 characters')
+    if value.isascii():
+        return value
     try:
         value.encode('utf8')
     except UnicodeError as exc:
@@ -78,6 +79,162 @@ def build_chains(sources, *, max_gap_px=0, candidate_budget=1_000_000,
     A repeated (domain, endpoint_id) must have exactly equal received numeric
     xy and w values. No tolerance or implicit welding is used.
     """
+    return _build_chains(sources, max_gap_px=max_gap_px, candidate_budget=candidate_budget,
+                         checkpoint=checkpoint, phase_coordinates=False)
+
+
+def _build_phase_chains(sources, *, max_gap_px, candidate_budget, checkpoint):
+    """Provide the policy worker the numeric coordinates already validated here."""
+    if (type(sources) is list and 64 <= len(sources) <= MAX_SOURCES
+            and type(max_gap_px) in (int, float) and max_gap_px == 0
+            and type(candidate_budget) is int and 0 <= candidate_budget <= MAX_CANDIDATE_CHECKS
+            and callable(checkpoint)):
+        from .native_chain import operation
+        walk = operation()
+        if walk is not None:
+            result = _zero_gap_phase(sources, float(max_gap_px), walk, checkpoint)
+            if result is not None:
+                return result
+    return _build_chains(sources, max_gap_px=max_gap_px, candidate_budget=candidate_budget,
+                         checkpoint=checkpoint, phase_coordinates=True)
+
+
+def _zero_gap_phase(sources, radius, walk, checkpoint):
+    """Validate author inputs and resolve the declared topology as packed indices."""
+    from .native_chain import packed_walk
+
+    checkpoint()
+    source_ids, endpoint_keys, projected, lengths = [], [], [], []
+    known_sources, known_domains, endpoint_geometry = set(), set(), {}
+    for index, source in enumerate(sources):
+        if index % 256 == 0:
+            checkpoint()
+        _need(type(source) is dict and source.keys() == _FIELDS, 'source fields differ')
+        sid = _text(source['source_id'])
+        domain = source['domain']
+        if type(domain) is not str or domain not in known_domains:
+            domain = _text(domain)
+            known_domains.add(domain)
+        _need(sid not in known_sources, 'duplicate source_id')
+        known_sources.add(sid)
+        ends, xy, weights = source['endpoint_ids'], source['xy'], source['w']
+        _need(type(ends) is list and len(ends) == 2, 'two endpoint IDs required')
+        ends = (_text(ends[0]), _text(ends[1]))
+        _need(type(xy) is list and len(xy) == 2, 'two original projected points required')
+        points = []
+        for point in xy:
+            _need(type(point) is list and len(point) == 2, '2D point required')
+            points.append((_number(point[0]), _number(point[1])))
+        _need(type(weights) is list and len(weights) == 2
+              and _number(weights[0]) > 0 and _number(weights[1]) > 0,
+              'both original projection w values must be positive')
+        for side, endpoint in enumerate(ends):
+            key = domain, endpoint
+            geometry = (tuple(xy[side]), weights[side])
+            previous = endpoint_geometry.setdefault(key, geometry)
+            _need(previous == geometry, 'conflicting xy/w for the same (domain, endpoint_id)')
+            endpoint_keys.append(key)
+        length = math.hypot(points[1][0] - points[0][0], points[1][1] - points[0][1])
+        _need(math.isfinite(length), 'source chord length is outside binary64 range')
+        source_ids.append(sid)
+        projected.append(tuple(points))
+        lengths.append(length)
+
+    total_length = _sum_lengths(lengths, checkpoint)
+    # Owned source order follows evaluated mesh, author slot and edge ordinal.
+    # Only geometrically tied half-edges use this rank; audit IDs stay scoped to the capture.
+    layout = packed_walk(walk, source_ids, endpoint_keys, endpoint_geometry, checkpoint, stable_ties=True)
+    if layout is None:
+        return None
+    return _zero_gap_walk_result(source_ids, projected, lengths, total_length, layout, radius, checkpoint)
+
+
+def _zero_gap_walk_result(source_ids, projected, lengths, total_length, layout, radius, checkpoint):
+    source_order, vertices, steps, offsets, terminals, degrees = layout
+    output = []
+    branch = degenerate = eligible = 0
+    orientations = 'forward', 'reverse'
+    for index, (start, stop) in enumerate(zip(offsets, offsets[1:])):
+        first, last = terminals[2 * index:2 * index + 2]
+        domain, vertex = vertices[first]
+        closed = first == last and degrees[first] == 2
+        if not closed:
+            for node, source in ((first, steps[start] // 2), (last, steps[stop - 1] // 2)):
+                if degrees[node] != 1:
+                    branch += 1
+                elif lengths[source] == 0:
+                    degenerate += 1
+                else:
+                    eligible += 1
+        seam = vertex if closed else None
+        ordered = []
+        for position in range(start, stop):
+            if position % 256 == 0:
+                checkpoint()
+            half = steps[position]
+            ordered.append(dict(source_id=source_ids[half // 2], orientation=orientations[half % 2]))
+        checkpoint()
+        chain_id = _chain_id(domain, ordered, closed, seam)
+        checkpoint()
+        output.append((dict(chain_id=chain_id, closed=closed, ordered_sources=ordered, seam_node=seam), domain))
+    checkpoint()
+    output.sort(key=lambda item: item[0]['chain_id'])
+    checkpoint()
+    chains, chain_domains, xy_by_source = [], {}, {}
+    for index, (chain, domain) in enumerate(output):
+        if index % 256 == 0:
+            checkpoint()
+        chains.append(chain)
+        chain_domains[chain['chain_id']] = domain
+    for position, index in enumerate(source_order):
+        if position % 256 == 0:
+            checkpoint()
+        xy_by_source[source_ids[index]] = projected[index]
+    result = _result(chains, xy_by_source, chain_domains, len(source_ids), total_length, len(chains),
+                     radius, eligible, branch, degenerate)
+    checkpoint()
+    return result
+
+
+def _sum_lengths(lengths, checkpoint):
+    checkpoint()
+    try:
+        length = math.fsum(lengths)
+    except OverflowError as exc:
+        raise ValueError('total source length is outside binary64 range') from exc
+    _need(math.isfinite(length), 'nonfinite total source length')
+    checkpoint()
+    return length
+
+
+def _result(chains, xy_by_source, chain_domains, source_count, total_length, topology_count,
+            radius, eligible, branch, degenerate, *, checks=0, candidates=0, same_chain_checks=0,
+            ambiguous_count=0, applied_links=None, rejected_cycles=None):
+    if applied_links is None:
+        applied_links = []
+    if rejected_cycles is None:
+        rejected_cycles = []
+    return dict(schema=SCHEMA, chains=chains, xy_by_source=xy_by_source, chain_domains=chain_domains,
+        evidence=dict(source_count=source_count, original_source_length_sum=total_length,
+            topology_chain_count=topology_count, output_chain_count=len(chains),
+            max_gap_screen_px=radius, eligible_endpoint_count=eligible,
+            candidate_distance_checks=checks, candidate_pairs=candidates,
+            same_chain_neighbor_checks_excluded=same_chain_checks,
+            ambiguous_endpoint_count=ambiguous_count,
+            branch_endpoints_excluded=branch, degenerate_endpoints_excluded=degenerate,
+            applied_link_count=len(applied_links), applied_links=applied_links,
+            rejected_cycle_components=rejected_cycles, generated_source_count=0,
+            sequencing='original topology -> unique-pair link -> caller invokes v1 split/orient/min with link_length_px=0'),
+        qualification=dict(profile=PROFILE, native_equivalent=False, weld_executed=False,
+            geometry_generated=False, coordinates='caller-supplied positive-w original screen pixels',
+            gap_units='explicit screen pixels; caller owns native radius scaling',
+            endpoint_identity='same domain/endpoint ID requires exactly equal received numeric xy and w',
+            cancellation='cooperative <=256 Python work units per phase; sorts, hashing, fsum and allocations have stage checks only; no GUI latency guarantee',
+            competition_policy='retain unlinked; no nearest or tie-break inference',
+            new_cycles='reject all links in that component; original topology loops retained'))
+
+
+def _build_chains(sources, *, max_gap_px, candidate_budget, checkpoint, phase_coordinates):
     _need(callable(checkpoint), 'checkpoint must be callable')
     checkpoint()
     _need(type(sources) is list and len(sources) <= MAX_SOURCES, 'source count/type limit')
@@ -123,23 +280,22 @@ def build_chains(sources, *, max_gap_px=0, candidate_budget=1_000_000,
         lengths.append(length)
         row = dict(sid=sid, domain=domain, ends=ends, points=points, length=length)
         rows[sid] = row
-        xy_map[sid] = copy.deepcopy(xy)
+        # Shape and leaves are exact plain lists and immutable numeric scalars.
+        xy_map[sid] = tuple(points) if phase_coordinates else [xy[0].copy(), xy[1].copy()]
         for end, node in enumerate(ends):
             adjacency.setdefault((domain, node), []).append((sid, end))
+    # Match the native worker for owned zero-gap chains. The standalone linker
+    # and the positive-gap candidate selector still use explicit source IDs.
+    owned_zero_gap = phase_coordinates and radius == 0
+    source_tie = {sid: i for i, sid in enumerate(rows)}.__getitem__ if owned_zero_gap else str
     for neighbors in adjacency.values():
         cooperate('adjacency_lists')
         if len(neighbors) > 256:
             cooperate('adjacency_sort', force=True)
-        neighbors.sort(key=lambda half: (rows[half[0]]['ends'][1-half[1]], half[1], half[0]))
+        neighbors.sort(key=lambda half: (rows[half[0]]['ends'][1-half[1]], half[1], source_tie(half[0])))
         if len(neighbors) > 256:
             cooperate('adjacency_sort', force=True)
-    cooperate('length_sum', force=True)
-    try:
-        total_length = math.fsum(lengths)
-    except OverflowError as exc:
-        raise ValueError('total source length is outside binary64 range') from exc
-    _need(math.isfinite(total_length), 'nonfinite total source length')
-    cooperate('length_sum', force=True)
+    total_length = _sum_lengths(lengths, checkpoint)
 
     visited, topo = set(), []
 
@@ -153,13 +309,15 @@ def build_chains(sources, *, max_gap_px=0, candidate_budget=1_000_000,
             row = rows[sid]
             steps.append(dict(source_id=sid, orientation='forward' if entering == 0 else 'reverse'))
             exit_key = (row['domain'], row['ends'][1-entering])
-            if len(adjacency[exit_key]) != 2:
+            neighbors = adjacency[exit_key]
+            if len(neighbors) != 2:
                 break
-            candidates = [half for half in adjacency[exit_key] if half[0] not in visited]
-            if not candidates:
+            first, second = neighbors
+            # The just-consumed half-edge already belongs to this vertex.
+            candidate = second if first[0] == sid else first
+            if candidate[0] in visited:
                 break
-            _need(len(candidates) == 1, 'invalid degree-two topology')
-            sid, entering = candidates[0]
+            sid, entering = candidate
         closed = exit_key == start_key and len(adjacency[start_key]) == 2
         seam = start_key[1] if closed else None
         cooperate('chain_hash', force=True)
@@ -193,7 +351,7 @@ def build_chains(sources, *, max_gap_px=0, candidate_budget=1_000_000,
         candidates = [half for half in adjacency[vertex] if half[0] not in visited]
         if candidates:
             sid, end = min(candidates, key=lambda half:
-                           (rows[half[0]]['ends'][1-half[1]], half[0], half[1]))
+                           (rows[half[0]]['ends'][1-half[1]], source_tie(half[0]), half[1]))
             follow(vertex, sid, end)
     _need(len(visited) == len(rows), 'topology lost a source')
     cooperate('topology_sort', force=True)
@@ -384,26 +542,10 @@ def build_chains(sources, *, max_gap_px=0, candidate_budget=1_000_000,
     for count in neighbor_count:
         cooperate('ambiguity_evidence')
         ambiguous_count += count > 1
-    result = dict(schema=SCHEMA, chains=chains,
-        xy_by_source=ordered_xy, chain_domains=chain_domains,
-        evidence=dict(source_count=len(rows), original_source_length_sum=total_length,
-            topology_chain_count=len(topo), output_chain_count=len(chains),
-            max_gap_screen_px=radius, eligible_endpoint_count=len(eligible),
-            candidate_distance_checks=checks, candidate_pairs=candidates,
-            same_chain_neighbor_checks_excluded=same_chain_checks,
-            ambiguous_endpoint_count=ambiguous_count,
-            branch_endpoints_excluded=branch_ends, degenerate_endpoints_excluded=degenerate_ends,
-            applied_link_count=len(accepted),
-            applied_links=applied_links,
-            rejected_cycle_components=rejected_cycles, generated_source_count=0,
-            sequencing='original topology -> unique-pair link -> caller invokes v1 split/orient/min with link_length_px=0'),
-        qualification=dict(profile=PROFILE, native_equivalent=False, weld_executed=False,
-            geometry_generated=False, coordinates='caller-supplied positive-w original screen pixels',
-            gap_units='explicit screen pixels; caller owns native radius scaling',
-            endpoint_identity='same domain/endpoint ID requires exactly equal received numeric xy and w',
-            cancellation='cooperative <=256 Python work units per phase; sorts, hashing, fsum and allocations have stage checks only; no GUI latency guarantee',
-            competition_policy='retain unlinked; no nearest or tie-break inference',
-            new_cycles='reject all links in that component; original topology loops retained'))
+    result = _result(chains, ordered_xy, chain_domains, len(rows), total_length, len(topo), radius,
+                     len(eligible), branch_ends, degenerate_ends, checks=checks, candidates=candidates,
+                     same_chain_checks=same_chain_checks, ambiguous_count=ambiguous_count,
+                     applied_links=applied_links, rejected_cycles=rejected_cycles)
     checkpoint()
     # All containers were allocated here; the only copied input container is a
     # fixed 2x2 xy list above. No shared mutable input or global state is exposed.

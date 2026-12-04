@@ -7,10 +7,71 @@ caller. No E*T array, projection, BLAS operation, or alternate tolerance exists
 here. The ORTHO adapter passes view depth; the PERSP adapter passes reciprocal
 clip-w in the same affine screen domain. Numerical helpers are imported lazily.
 """
+from contextlib import contextmanager
+from contextvars import ContextVar
+
 import numpy as np
 
 
-def triangle_intervals_batch(index, ids, ends, depths, intervals, stats):
+_active_pair_clipper = ContextVar('toon_render_pair_clipper', default=None)
+
+
+def get_pair_clipper():
+    return _active_pair_clipper.get()
+
+
+@contextmanager
+def use_pair_clipper(clipper):
+    """Limit device work to the owning synchronous render callback."""
+    token = _active_pair_clipper.set(clipper)
+    try:
+        yield
+    finally:
+        _active_pair_clipper.reset(token)
+
+
+def triangle_intervals_for_edges(index, ids, owners, xy, depths, intervals, stats, *,
+                                 library, checkpoint=None):
+    """Use the bounded native filter when available and replay uncertain pairs exactly."""
+    from .intervals import UnresolvedVisibility
+    from .native_intervals import clip_pairs
+
+    clipper = get_pair_clipper()
+    native = clipper.clip(index, ids, owners, xy, depths, intervals, checkpoint) if clipper is not None else None
+    if native is None and library is not None:
+        native = clip_pairs(library, index, ids, owners, xy, depths, intervals, checkpoint)
+    if native is not None:
+        state, exact_zeros, columns = native
+        uncertain = np.flatnonzero(state == 2)
+        if not len(uncertain):
+            keep = np.flatnonzero(state == 1)
+            stats['exact_predicate_fallbacks'] += int(exact_zeros.sum(dtype=np.int64))
+            return ids[keep], *columns[keep].T, keep
+        uncertain_owners = owners[uncertain]
+        replay_stats = dict(stats)
+        try:
+            _, lo, hi, g0, g1, pair_rows = triangle_intervals_batch(
+                index, ids[uncertain], xy[uncertain_owners], depths[uncertain_owners],
+                intervals[uncertain_owners], replay_stats, checkpoint=checkpoint,
+            )
+        except UnresolvedVisibility:
+            # Keep original stage ordering and diagnostics for an exceptional batch.
+            pass
+        else:
+            keep = uncertain[pair_rows]
+            state[keep] = 1
+            for slot, values in enumerate((lo, hi, g0, g1)):
+                columns[keep, slot] = values
+            keep = np.flatnonzero(state == 1)
+            replay_stats['exact_predicate_fallbacks'] += int(exact_zeros.sum(dtype=np.int64))
+            stats.update(replay_stats)
+            return ids[keep], *columns[keep].T, keep
+    return triangle_intervals_batch(
+        index, ids, xy[owners], depths[owners], intervals[owners], stats, checkpoint=checkpoint,
+    )
+
+
+def triangle_intervals_batch(index, ids, ends, depths, intervals, stats, *, checkpoint=None):
     """Return ids/lo/hi/g0/g1 and stable original pair_rows after filtering.
 
     ids[N], ends[N,2,2], depths[N,2], intervals[N,2] describe independent pairs.
@@ -45,11 +106,13 @@ def triangle_intervals_batch(index, ids, ends, depths, intervals, stats):
     uncertain = np.flatnonzero(np.abs(det) <= det_error)
     force_exact = np.zeros(len(ids), dtype=bool)
     force_exact[uncertain] = True
-    for j in uncertain:
+    for ordinal,j in enumerate(uncertain):
+        if checkpoint is not None and ordinal%128==0:checkpoint()
         det[j] = _representable_fraction(_exact_cross_points(tri[j, 0], tri[j, 1], tri[j, 2]))
         stats['exact_predicate_fallbacks'] += 1
     zero = det == 0
-    for j in np.flatnonzero(zero):
+    for ordinal,j in enumerate(np.flatnonzero(zero)):
+        if checkpoint is not None and ordinal%128==0:checkpoint()
         if all(_exact_cross_points(ends[j, 0], ends[j, 1], p) == 0 for p in tri[j]):
             active_ends = ends[j, 0]+np.asarray(intervals[j])[:, None]*(ends[j, 1]-ends[j, 0])
             axis = int(np.argmax(np.abs(ends[j, 1]-ends[j, 0])))
@@ -71,6 +134,7 @@ def triangle_intervals_batch(index, ids, ends, depths, intervals, stats):
     live = np.ones(count, dtype=bool)
     unresolved = np.zeros(count, dtype=bool)
     for k in range(3):
+        if checkpoint is not None:checkpoint()
         forward = index.vertices[ids, k] < index.vertices[ids, (k+1) % 3]
         a = np.where(forward[:, None], tri[:, k], tri[:, (k+1) % 3])
         b = np.where(forward[:, None], tri[:, (k+1) % 3], tri[:, k])
@@ -82,7 +146,8 @@ def triangle_intervals_batch(index, ids, ends, depths, intervals, stats):
             q = point-a
             f = _cross(e, q)
             error = 64*np.finfo(float).eps*(np.abs(e[:, 0]*q[:, 1])+np.abs(e[:, 1]*q[:, 0]))
-            for j in np.flatnonzero(live & ((np.abs(f) <= error) | force_exact)):
+            for ordinal,j in enumerate(np.flatnonzero(live & ((np.abs(f) <= error) | force_exact))):
+                if checkpoint is not None and ordinal%128==0:checkpoint()
                 f[j] = _representable_fraction(_exact_cross_points(a[j], b[j], point[j]))
                 stats['exact_predicate_fallbacks'] += 1
             values.append(f*orientation)
@@ -94,7 +159,8 @@ def triangle_intervals_batch(index, ids, ends, depths, intervals, stats):
         # Replay the complete three-plane clip with exact rational endpoints
         # for only the flagged pairs. An exact zero-measure piece is empty;
         # an exact positive piece that float64 cannot represent still fails.
-        for j in np.flatnonzero(unresolved):
+        for ordinal,j in enumerate(np.flatnonzero(unresolved)):
+            if checkpoint is not None and ordinal%128==0:checkpoint()
             exact = _exact_clip_interval(tri[j], ends[j], intervals[j],
                                          index.vertices[ids[j]])
             if exact is None:
@@ -120,7 +186,8 @@ def triangle_intervals_batch(index, ids, ends, depths, intervals, stats):
         terms = np.column_stack((z[:, 0]-source_depth, u*da, v*db))
         gap = terms.sum(axis=1)
         error = 256*np.finfo(float).eps*(np.abs(terms).sum(axis=1)+np.abs(z).max(axis=1))
-        for j in np.flatnonzero((np.abs(gap) <= error) | force_exact):
+        for ordinal,j in enumerate(np.flatnonzero((np.abs(gap) <= error) | force_exact)):
+            if checkpoint is not None and ordinal%128==0:checkpoint()
             gap[j] = _representable_fraction(_exact_gap(tri[j], z[j], point[j], source_depth[j]))
             stats['exact_predicate_fallbacks'] += 1
         gaps.append(gap)

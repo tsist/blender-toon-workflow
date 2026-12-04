@@ -11,31 +11,25 @@ bl_info = {
 _RELEASE_VERSION = '1.0.1'
 
 
-def _validate_payload():
-    import hashlib,json
-    from pathlib import Path,PurePosixPath
-    root=Path(__file__).resolve().parent
-    manifest=json.loads((root/'bundle.json').read_text(encoding='utf8'))
-    if manifest.get('schema')!='toon-unified-bundle.v1' or manifest.get('version')!=_RELEASE_VERSION:
+def _validate_payload(scope):
+    import json
+    from pathlib import Path
+    from ._bundle_closure import hold_bundle
+
+    root = Path(__file__).resolve().parent
+    hold_bundle(root, scope)
+    manifest = json.loads((root/'bundle.json').read_text(encoding='utf-8'))
+    if manifest.get('version') != _RELEASE_VERSION:
         raise RuntimeError('三渲二安装包身份不匹配')
-    files=manifest.get('files')
-    if type(files) is not dict or not 1<=len(files)<=512:
-        raise RuntimeError('三渲二安装包文件清单无效')
-    for name,expected in files.items():
-        relative=PurePosixPath(name)
-        if relative.is_absolute() or '..' in relative.parts or '\\' in name:
-            raise RuntimeError('三渲二安装包包含非法路径')
-        path=root/name
-        if path.is_symlink() or not path.resolve().is_relative_to(root) or not path.is_file():
-            raise RuntimeError('三渲二安装包缺少文件：'+name)
-        if hashlib.sha256(path.read_bytes()).hexdigest()!=expected:
-            raise RuntimeError('三渲二安装包内容已改变：'+name)
 
 
 def register():
-    _validate_payload()
-    from . import toon_workflow_addon
-    toon_workflow_addon.register()
+    from contextlib import ExitStack
+
+    with ExitStack() as scope:
+        _validate_payload(scope)
+        from . import toon_workflow_addon
+        toon_workflow_addon.register()
 
 
 def unregister():

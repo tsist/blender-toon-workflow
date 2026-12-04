@@ -18,8 +18,6 @@ R阈值塑形和新R遮罩是不同输入。若希望新遮罩主导轮廓，可
 
 作者API：`hair_highlight_mask.attach(context, image, uv_name, black_level=0, white_level=1)`、`remove(context)`；真实描述并入`hair_map.describe(...)["highlight_mask"]`。母UI操作为`toon_hair_map.mask_attach`、`mask_remove`。源Mesh/UV/Image引用、内容和graph都受验证，冻结时另读真实RENDER的遮罩UV，冷验关联实际HM owner/target。HM整体移除也可回原接缝；单将HM强度归零不会撤销更早的独立finish参数修改。
 
-当前仍继承HM的EEVEE、单白Sun、零World和静态能量条件，受光门控是该条件下的近似。实际暗面/遮挡/零光、联合输出、美术与本次具体角色范围以`work/audit/<batch>/`为准；不外推任意半影、多光或Cycles。任意角色先看真实UV/根梢/分段节奏，旧爱音的遮罩位置、颜色和强度不是通用预设。
-
 公式图月牙形状修正另见`work/audit/<batch>/`。本次只替换前后发独立覆盖图，复用0.32原参数和入口，不升级内核或重写源UV。逐束细长弯曲、尖收、错开长短，不默认画成整头横环；具体判断方法归同一技能的`references/reference-style-calibration.md`。生成图仍只读R，实际尺寸/通道差/背景微噪声和黑白位在该批textures/MEASUREMENTS.json，不把提示中的“纯灰/纯黑/1024”当文件事实。
 
 后续用户指出该批实际落点不理想，其位置匹配采用撤回。当前UV纠偏恢复入口为`work/audit/<batch>/`：旧投影下段压扁、原UV镜像共享均有反例，最终仅新增独立ToonHairHighlightUVFit并原生烘焙适配，保全部旧UV。遮罩与固定贴图必须先适配真实UV/映射及表面落点；平面底图、合法绑定或开关图不能代签位置。具体规范集中于同一技能`references/reference-style-calibration.md#遮罩与固定贴图的uv适配`，采用文件和验证边界以新DELIVERY为准。

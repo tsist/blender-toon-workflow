@@ -25,7 +25,7 @@ def parameter_schema(operation):
         expected_sha256=dict(type='string',pattern='^[0-9a-f]{64}$')))
     implementation=dict(type='object',minProperties=1,maxProperties=256,
         additionalProperties=dict(type='string',pattern='^[0-9a-f]{64}$'),
-        description='exact current describe inventory; relative tools paths, no parent traversal')
+        description='exact current describe inventory; bundle.json pins the checked package members; relative paths only')
     manifest=obj(dict(schema=dict(enum=['toon-workflow-manifest.v1','toon-workflow-manifest.v2']),
         scene=dict(type='string',minLength=1,maxLength=256),view_layer=dict(type='string',minLength=1,maxLength=256),
         times=dict(type='array',minItems=1,maxItems=96,items=dict(type='number'),description='ordered nominal times; v2 records native effective times and rejects native-time collisions'),
@@ -45,6 +45,10 @@ def describe(operation=None,schema=False):
     __version__ = domain().__version__
     code_inventory = domain('joint_request').code_inventory
     compatibility = domain('runtime_compat')
+    try:
+        implementation = code_inventory()
+    except (OSError, ValueError) as exc:
+        raise Failure('CONFLICT', str(exc)) from exc
     return dict(domain='toon-workflow',version=__version__,manifest='toon-workflow-manifest.v2',
         legacy_manifests=['toon-workflow-manifest.v1'],
         state='toon-workflow-state.v1',operations=['run','inspect','edit','recover'],
@@ -63,7 +67,7 @@ def describe(operation=None,schema=False):
         time_policy=dict(current='blender-frame-set-f32-total.v1',
                          legacy='floor + float32 subframe; preserve order',
                          requested_times='preserved with strict effective-time receipts'),
-        implementation=code_inventory(),resources_limit=100,
+        implementation=implementation,resources_limit=100,
         edit_styles=dict(preset='toon.autonomous-style-file.v1; full document/recipe',
                          basic=dict(schema='toon-basic-line-width-edit.v1',
                                     fields=['schema','line_width'],
@@ -116,10 +120,11 @@ def anchors(command, params):
 
 
 def input_documents(command, params):
-    code_inventory = domain('joint_request').code_inventory
-    current=code_inventory()
-    if params['implementation']!=current:
-        raise Failure('CONFLICT','Toon workflow implementation inventory changed')
+    verify = domain('joint_extension').implementation_members
+    try:
+        current = verify(TOOLS, params['implementation'])
+    except (OSError, ValueError) as exc:
+        raise Failure('CONFLICT', str(exc)) from exc
     rows=[dict(file=str(TOOLS/name),expected_sha256=sha) for name,sha in current.items()]
     actual=effective_params(command,params)
     if 'state' in actual:

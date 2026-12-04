@@ -16,8 +16,6 @@ UV来自实际RENDER支撑三角形的CORNER层，不改原UV，也不从最终B
 
 来源resolved.v2核像素及颜色解释，实际RENDER UV/世界三角/tag/仿射表另存冻结摘要，各外采样再核对；实际存在UV_IMAGE时强制report.v6/eevee_joint_grid.uv-ink.v1及UV回执。缺回执或把带UV策略结果降为v5应拒绝；旧v1–v5无UV报告保原身份。图像只存名字而不增加Image指针消费者，提交作者时保fake-user以避免未被shader引用的图像丢失；外部图仍须公共资源闭合。跨工程新引用运输仍未提供，描边模板拒绝，当前成果以完整blend保留。
 
-本轮实际输入是既有爱音灰蓝瞳孔图，左右原UV与明确镜像分别绑定，不重画或改原贴图/UV。四采样联合输出、实际看图与限定采用由toon-line-uv-image-20261112-v001/DELIVERY.json记录；技术首片不等于全部公式图匹配、受光联动或即时视口已完成。
-
 ## 0.36 显式材质线色
 
 统一工作台→“材质与描边线色”：选择网格的真实已用材质槽，读取活动槽，选择作者颜色或指定常量颜色节点，设置独立混色量、基色明度系数及乘色，再应用。操作仅向新的描边作者Text写入本扩展，旧作者保留。原Alpha、像素线宽、世界坐标和源区间不变。移除最后一条方案后字段消失。共享材质会影响所有使用该材质的目标；需要进一步限定时显式指定线组ID和边类别。
@@ -39,8 +37,6 @@ CEL新建／替换被线色方案绑定的材质，预检会在副作用前拒�
 ## 分清颜色混合与覆盖
 
 Brush `Blend Amount`控制不透明度；Line Functions 的`color/amount`在现有墨色与指定颜色之间插值。两者含义不同。保持像素宽度和Alpha，改变RGB，才能检验颜色协作；不要靠整体降Alpha使轮廓和必要短线再次消失。线色、材质基色和最终受光色也不是同一种数据。
-
-本轮直接取得MyGO官方爱音页的`body_anon.png`：1150×1741、RGBA、506768B，保原始字节。已看整体和头部、发衣、手部裁片。头发线偏暗粉紫，皮肤/衣料轮廓偏冷灰蓝，睫毛偏棕；这是栅格观察，不是官方shader参数或统一精确色卡。图中发色、阴影、抗锯齿、Alpha混合会影响取样；不能把取到的最终RGB直接当未混合墨色。与此前Ave Mujica指南书分别保留来源。不同表情/衣装/机位不用于形状或逐像素相似率。
 
 ## 当前可复用能力
 
@@ -69,9 +65,3 @@ Brush `Blend Amount`控制不透明度；Line Functions 的`color/amount`在现�
 全量取样色换入会让当前暗部发束线对比不足，故不作全局默认。保留原墨色、按部件混入色彩后，发束分隔和整体色系更协调，作为下一步设计方向；仍需按外轮廓/内线、亮/影分别设计，不能将本例beta或RGB推广成官方值。两候选均为研究，不覆盖已采用0.35.2工程，不声称自动随材质/光照联动、正式发布或完整公式图匹配。
 
 ## 来源
-
-- [MyGO官方爱音页](https://anime.bang-dream.com/mygo/character/anon/)：参考图与实际观察。
-- [PSOFT Brush Settings](https://docs.psoft.co.jp/plb400w/en/latest/reference/Line_BrushSetting.html)：Blend Amount、Color Map与线宽分别控制。
-- [PSOFT Material Line Functions 4.1.3](https://docs.psoft.co.jp/plb400w/en/4.1.3/reference/Material_Line_Functions.html)：按材质/边类别换色。
-- [Unity Toon Shader Outline](https://docs.unity3d.com/Packages/com.unity.toonshader@0.9/manual/Outline.html)：基色/线色协调的设计参考；已读页面标0.9.7-preview。
-- Unity官方仓库commit`a04621d8ea682de3a0ae760c12e150d76430992d`、0.16.1-preview，`BuiltIn/UCTS_Outline.cginc`：基色纹理调制和独立光色开关的实现参照。其Unity Companion License限Unity-dependent项目，本任务只比较设计，未复制代码或添加依赖；不引入其反壳几何/距离线宽方案。

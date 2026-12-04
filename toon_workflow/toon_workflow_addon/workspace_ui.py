@@ -59,7 +59,7 @@ def _panel_draw(layout, context, panel):
 
 def _draw_shading(layout, context, _settings, advanced):
     from . import (cel_ui, component_ui, finish_ui, line_material_ui, media_render_ui,
-                   shot_look_ui, style_family_ui, style_set_ui, surface_ui)
+                   preset_library_ui, shot_look_ui, style_family_ui, style_set_ui, surface_ui)
 
     material = getattr(context.object, 'active_material', None)
     if material:
@@ -74,8 +74,11 @@ def _draw_shading(layout, context, _settings, advanced):
     row = layout.row(align=True)
     row.operator('toon_surface.update', text='更新色阶')
     row.operator('toon_surface.restore', text='还原原材质')
+    if hasattr(context.scene, preset_library_ui.PROP):
+        preset_library_ui.draw_material_preset_box(layout, context, show_save=False)
     if advanced:
         _module_sections(layout, context, 'cel_shader', (
+            ('preset_library', '三渲二预设库（材质与描边统一管理）', preset_library_ui),
             ('surface', '色阶、明暗羽化与材质库', surface_ui),
             ('components', '风格组件与混合 PBR', component_ui),
             ('finish', '高光、边缘光与强度动画', finish_ui),
@@ -161,15 +164,24 @@ def _draw_correction(layout, context, settings):
         layout.operator('toon_workbench.apply_shot')
 
 
-def _draw_lines(layout, context, settings, advanced):
-    from . import line_template_ui
-    pencil = context.scene.toon_viewport_preview
+def _draw_line_display(layout, pencil):
     layout.prop(pencil, 'enabled', text='开启视口描边', toggle=True, icon_value=_ICONS.action_id('line_viewport'))
+    layout.row(align=True).prop(pencil, 'display_mode', expand=True)
+
+
+def _draw_lines(layout, context, settings, advanced):
+    from . import line_template_ui, preset_library_ui
+    pencil = context.scene.toon_viewport_preview
+    _draw_line_display(layout, pencil)
     _props(layout, pencil, 'style_mode')
     if pencil.style_mode == 'BASIC':
         _props(layout, pencil, 'line_width', 'line_color', 'opacity')
     else:
         _props(layout, pencil, 'width_multiplier')
+    if (body := _section(layout, 'playback_cache', '播放预缓存', 'line_viewport')) is not None:
+        _panel_draw(body, context, pencil_backend('playback_ui').TOONVIEWPORT_PT_playback_cache)
+    if hasattr(context.scene, preset_library_ui.PROP):
+        preset_library_ui.draw_outline_preset_box(layout, context, show_save=advanced)
     operator = layout.operator('toon_viewport.author_file', text='为所选网格新建线组', icon='ADD')
     operator.action = 'NEW'
     if advanced:
@@ -190,17 +202,51 @@ def _draw_lines(layout, context, settings, advanced):
 
 
 def _draw_output(layout, context, settings, advanced):
-    from . import omni_preview_ui
+    from . import media_render_ui, omni_preview_ui
     addon, vector = (pencil_backend(name) for name in ('addon', 'vector_ui'))
+    scene = context.scene
+    media = getattr(scene, media_render_ui.PROP)
+    pencil = scene.toon_viewport_preview
+    busy = settings.job_state in _BUSY
+    has_camera = scene.camera is not None
+    has_eevee = scene.render.engine == 'BLENDER_EEVEE'
+    has_elements = len(pencil.elements) > 0
     _props(layout, settings, 'output_directory', 'render_mode')
     if settings.render_mode == 'SEQUENCE':
         _props(layout, settings, 'range_start', 'range_end', 'range_step')
-    primary_button(layout, 'toon_workbench.submit_workspace', '后台渲染分离线色通道',
+
+    profile = layout.column(align=True)
+    profile.enabled = not busy
+    profile.prop(media, 'enabled', text='原生媒体（支持透明材质）', toggle=True)
+    if media.enabled:
+        profile.prop(media, 'line_mode')
+        layout.label(text='EXR：底图、线稿、光学线、合成')
+        submit_label = '后台渲染原生媒体通道'
+    else:
+        layout.label(text='不透明联合 · 透明材质请开启原生媒体')
+        submit_label = '后台渲染不透明联合通道'
+    layout.label(text='联合通道跳过场景合成器')
+    if not has_camera:
+        layout.label(text='请先设置场景相机', icon='INFO')
+    elif not has_eevee:
+        layout.label(text='联合出图需要 EEVEE', icon='INFO')
+    primary_button(layout, 'toon_workbench.submit_workspace', submit_label,
                    icon_value=_ICONS.action_id('toon_output'),
-                   enabled=settings.job_state not in _BUSY)
-    row = layout.row(align=True)
-    row.operator('toon_viewport.export_camera_png', text='保存相机线稿')
-    row.operator('toon_omni.submit', text='生成环绕预览')
+                   enabled=not busy and has_camera and has_eevee)
+
+    lines = layout.column(align=True)
+    lines.enabled = has_camera
+    preview = lines.row(align=True)
+    preview.enabled = pencil.enabled
+    preview.operator('toon_viewport.export_camera_png', text='相机预览线稿（视口细分）')
+    lines.operator('toon_viewport.export_render_png', text='导出正式渲染线稿')
+    elements = lines.row(align=True)
+    elements.enabled = has_elements
+    elements.operator('toon_viewport.export_elements', text='导出分层线稿 EXR')
+    if has_camera and not has_elements:
+        layout.label(text='分层 EXR 请先在进阶添加线元素', icon='INFO')
+    layout.label(text='历史审片：正式线稿接回原合成器')
+    layout.operator('toon_omni.submit', text='生成环绕预览')
     if not advanced:
         if (body := _section(layout, 'omni_quick', '环绕预览设置', 'toon_output')) is not None:
             omni_preview_ui.draw_contents(body, context)
@@ -244,6 +290,13 @@ _PAGES = {'SHADING': _draw_shading, 'FACE': _draw_face, 'LINES': _draw_lines, 'O
 
 
 def draw(layout, context):
+    display_scene = pencil_backend('playback_view').scene_for_display(context.scene)
+    if display_scene != context.scene:
+        # The temporary scene owns replay meshes. Display choices still belong
+        # to the author scene, and the original window owns the exit operator.
+        _draw_line_display(layout, display_scene.toon_viewport_preview)
+        _panel_draw(layout, context, pencil_backend('playback_ui').TOONVIEWPORT_PT_playback_cache)
+        return
     settings = getattr(context.scene, wb.PROP)
     draw_heavy_workspace_header(layout, DOMAIN, _ICONS, settings, stage_prop='stage', level_prop='level')
     busy = _busy(context)

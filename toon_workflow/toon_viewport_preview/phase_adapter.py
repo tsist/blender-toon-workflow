@@ -4,8 +4,8 @@
 Does not evaluate curves, generate geometry, weld, or claim native equivalence.
 """
 import math
-from .linker import build_chains
-from ._support.chain_policy import plan_style_chains
+from .linker import build_chains, _build_phase_chains
+from ._support.chain_policy import plan_style_chains, _linked_phase_spans
 
 NATIVE_KEYS = {'line_link_length', 'line_split_angle', 'line_direction',
                'min_line_length', 'loop_direction_type'}
@@ -51,6 +51,24 @@ def native_policy(parameters, *, pixel_scale):
                 qualification='autonomous explicit pixel scaling; not native equivalence')
 
 
+def _anchored_policy(chains, policy, seam_anchor, checkpoint):
+    if seam_anchor is None:
+        return policy
+    import copy
+
+    owned = copy.deepcopy(policy)
+    for chain in chains:
+        if not chain['closed']:
+            continue
+        for index, step in enumerate(chain['ordered_sources']):
+            if index % 256 == 0:
+                checkpoint()
+            if step['source_id'] == seam_anchor['source_id']:
+                owned['seam_tokens'][chain['chain_id']] = dict(seam_anchor)
+                break
+    return owned
+
+
 def plan_sources(sources, *, policy, max_gap_px=0, candidate_budget=1_000_000,
                  checkpoint=lambda: None, include_arc=False,seam_anchor=None):
     """Return original-order phase/suppression plus full independent evidence.
@@ -63,12 +81,7 @@ def plan_sources(sources, *, policy, max_gap_px=0, candidate_budget=1_000_000,
         raise ValueError('include_arc must be a boolean')
     linked = build_chains(sources, max_gap_px=max_gap_px,
                           candidate_budget=candidate_budget, checkpoint=checkpoint)
-    if seam_anchor is not None:
-        import copy
-        policy=copy.deepcopy(policy)
-        for chain in linked['chains']:
-            if chain['closed'] and any(step['source_id']==seam_anchor['source_id'] for step in chain['ordered_sources']):
-                policy['seam_tokens'][chain['chain_id']]=dict(seam_anchor)
+    policy = _anchored_policy(linked['chains'], policy, seam_anchor, checkpoint)
     planned = plan_style_chains(linked['chains'], linked['xy_by_source'], policy,
                                 checkpoint=checkpoint)
     spans = {row['source_id']: row for row in planned['source_spans']}
@@ -97,3 +110,27 @@ def plan_sources(sources, *, policy, max_gap_px=0, candidate_budget=1_000_000,
         import numpy as np
         result['arc_px'] = np.asarray(arcs, np.float64).reshape(-1, 2)
     return result
+
+
+def _boundary_phase_spans(sources, *, policy, max_gap_px, checkpoint, include_arc, seam_anchor):
+    linked = _build_phase_chains(sources, max_gap_px=max_gap_px, candidate_budget=1_000_000,
+                                 checkpoint=checkpoint)
+    ordinals = {}
+    for index, source in enumerate(sources):
+        if index % 256 == 0:
+            checkpoint()
+        ordinals[source['source_id']] = index
+    return _linked_boundary_policy(linked, ordinals, policy, include_arc=include_arc,
+                                   seam_anchor=seam_anchor, checkpoint=checkpoint)
+
+
+def _linked_boundary_policy(linked, ordinals, policy, *, include_arc, seam_anchor, checkpoint):
+    chains = linked['chains']
+    policy = _anchored_policy(chains, policy, seam_anchor, checkpoint)
+    phases, active, arcs, collapsed, counts, normalized = _linked_phase_spans(
+        chains, linked['xy_by_source'], ordinals, policy, include_arc=include_arc, checkpoint=checkpoint)
+    if collapsed:
+        from .dash_splitter import DashPrecisionError
+        raise DashPrecisionError('positive source length cannot advance finite prefix')
+    checkpoint()
+    return phases, active, arcs, dict(linker=linked['evidence'], counts=counts, policy=normalized)

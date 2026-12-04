@@ -372,6 +372,14 @@ def _canonical_digest(value, *, ensure_ascii=False, checkpoint=lambda: None):
         separators=(",", ":"),
         allow_nan=False,
     )
+    # The only variable-size members in these internal hash payloads are
+    # ordered sources and seam tokens. For small values the one-shot encoder
+    # emits the same canonical bytes without one Python call per JSON token.
+    if len(value.get("ordered_sources", value.get("seam_tokens", ()))) <= 24:
+        checkpoint()
+        digest = hashlib.sha256(encoder.encode(value).encode("utf-8")).hexdigest()
+        checkpoint()
+        return digest
     digest = hashlib.sha256()
     for index, chunk in enumerate(encoder.iterencode(value)):
         _periodic_checkpoint(index, checkpoint)
@@ -379,35 +387,30 @@ def _canonical_digest(value, *, ensure_ascii=False, checkpoint=lambda: None):
     return digest.hexdigest()
 
 
-def _turn(left, right):
-    """Copy of the established screen-chord turn rule; None means collapsed."""
-    a = [float(left[1][i]) - float(left[0][i]) for i in range(2)]
-    b = [float(right[1][i]) - float(right[0][i]) for i in range(2)]
-    na, nb = math.hypot(*a), math.hypot(*b)
-    if not all(math.isfinite(value) for value in (*a, *b, na, nb)):
+def _screen_unit(xy):
+    dx, dy = xy[1][0] - xy[0][0], xy[1][1] - xy[0][1]
+    length = math.hypot(dx, dy)
+    if not math.isfinite(dx) or not math.isfinite(dy) or not math.isfinite(length):
         _fail("NONFINITE_SCREEN_CHORD", "$.xy_by_source")
-    if na == 0 or nb == 0:
+    return (dx / length, dy / length) if length else None
+
+
+def _unit_turn(a, b):
+    if a is None or b is None:
         return None
-    a = [value / na for value in a]
-    b = [value / nb for value in b]
-    return math.degrees(
-        math.atan2(
-            abs(a[0] * b[1] - a[1] * b[0]),
-            a[0] * b[0] + a[1] * b[1],
-        )
-    )
+    return math.degrees(math.atan2(abs(a[0] * b[1] - a[1] * b[0]), a[0] * b[0] + a[1] * b[1]))
 
 
-def _split_chain(chain, xy_by_source, angle, checkpoint):
+def _split_chain(chain, xy_by_source, angle, checkpoint, *, compact=False):
     """Reuse the v2 style-domain split and its stable split-ID construction."""
     original = {
         "chain_id": chain["chain_id"],
         "closed": chain["closed"],
-        "ordered_sources": _copy_steps(chain["ordered_sources"], checkpoint),
+        "ordered_sources": chain["ordered_sources"] if compact else _copy_steps(chain["ordered_sources"], checkpoint),
         "seam_node": chain["seam_node"],
     }
     steps = chain["ordered_sources"]
-    evidence = {
+    evidence = None if compact else {
         "parent_chain_id": chain["chain_id"],
         "split_angle_degrees": angle,
         "policy": _SPLIT_POLICY,
@@ -417,52 +420,46 @@ def _split_chain(chain, xy_by_source, angle, checkpoint):
         "style_chain_ids": [chain["chain_id"]],
         "geometry_manifest_changed": False,
     }
-    if angle is None:
-        return [original], evidence
+    count = len(steps)
+    starts_at = 0 if chain["closed"] else 1
+    if angle is None or starts_at == count:
+        return [original], False if compact else evidence
 
     oriented = []
     for index, step in enumerate(steps):
         _periodic_checkpoint(index, checkpoint)
         xy = xy_by_source[step["source_id"]]
-        oriented.append(xy if step["orientation"] == "forward" else xy[::-1])
-
-    count = len(steps)
-    cuts = []
-    for right in range(0 if chain["closed"] else 1, count):
-        _periodic_checkpoint(right, checkpoint)
-        left = (right - 1) % count
-        degrees = _turn(oriented[left], oriented[right])
-        cut = angle is not None and (
-            degrees is None or angle == 0 or degrees > angle
-        )
-        cuts.append(
-            {
-                "left_source": steps[left]["source_id"],
-                "right_source": steps[right]["source_id"],
-                "before_ordinal": right,
-                "turn_degrees": degrees,
-                "cut": cut,
-                "reason": (
-                    "collapsed_screen_chord"
-                    if degrees is None
-                    else "split_zero_each_source"
-                    if angle == 0
-                    else "turn_exceeds_threshold"
-                    if cut
-                    else "retained_topology_join"
-                ),
-            }
-        )
-    evidence["cuts"] = cuts
-
-    if not any(row["cut"] for row in cuts):
-        return [original], evidence
+        oriented.append(_screen_unit(xy if step["orientation"] == "forward" else xy[::-1]))
 
     cut_positions = set()
-    for index, row in enumerate(cuts):
-        _periodic_checkpoint(index, checkpoint)
-        if row["cut"]:
-            cut_positions.add(row["before_ordinal"])
+    for right in range(starts_at, count):
+        _periodic_checkpoint(right, checkpoint)
+        left = (right - 1) % count
+        degrees = _unit_turn(oriented[left], oriented[right])
+        cut = degrees is None or angle == 0 or degrees > angle
+        if cut:
+            cut_positions.add(right)
+        if not compact:
+            evidence["cuts"].append(
+                {
+                    "left_source": steps[left]["source_id"],
+                    "right_source": steps[right]["source_id"],
+                    "before_ordinal": right,
+                    "turn_degrees": degrees,
+                    "cut": cut,
+                    "reason": (
+                        "collapsed_screen_chord"
+                        if degrees is None
+                        else "split_zero_each_source"
+                        if angle == 0
+                        else "turn_exceeds_threshold"
+                        if cut
+                        else "retained_topology_join"
+                    ),
+                }
+            )
+    if not cut_positions:
+        return [original], False if compact else evidence
     begin = min(cut_positions) if chain["closed"] else 0
     groups = []
     current = []
@@ -472,12 +469,15 @@ def _split_chain(chain, xy_by_source, angle, checkpoint):
         if current and ordinal in cut_positions:
             groups.append(current)
             current = []
-        current.append(dict(steps[ordinal]))
+        current.append(steps[ordinal] if compact else dict(steps[ordinal]))
     groups.append(current)
 
     result = []
     for index, group in enumerate(groups):
         _periodic_checkpoint(index, checkpoint)
+        if compact:
+            result.append({"ordered_sources": group, "closed": False})
+            continue
         payload = {
             "parent_chain": chain["chain_id"],
             "split_angle_degrees": angle,
@@ -496,6 +496,8 @@ def _split_chain(chain, xy_by_source, angle, checkpoint):
             }
         )
 
+    if compact:
+        return result, True
     evidence["applied"] = True
     evidence["closed_parent_cut_to_open"] = bool(chain["closed"])
     evidence["style_chain_ids"] = []
@@ -515,22 +517,32 @@ def _traversal_points(step, xy_by_source):
 def _signed_area(chain, xy_by_source, checkpoint):
     """Exact sign/area of admitted binary64 endpoints, not exact projection.
 
-    Local-origin differences avoid unnecessarily large products. Fractions
-    preserve all bits even for translated subpixel loops or extreme offsets.
-    The endpoint-list polygon includes the same declared joins as v1 did.
+    Every admitted coordinate is a dyadic rational. A common integer scale
+    per axis preserves all bits, including translated subpixel loops. Convert
+    to a Fraction once so the public numerator and denominator are unchanged.
     """
     first = _traversal_points(chain["ordered_sources"][0], xy_by_source)[0]
-    origin = tuple(Fraction.from_float(value) for value in first)
-    previous = (Fraction(0), Fraction(0))
-    twice_area = Fraction(0)
+    shift_x = shift_y = 0
     for index, step in enumerate(chain["ordered_sources"]):
-        for point_index, point in enumerate(_traversal_points(step, xy_by_source)):
+        for point_index, (x, y) in enumerate(_traversal_points(step, xy_by_source)):
             _periodic_checkpoint(index * 2 + point_index, checkpoint)
-            current = tuple(Fraction.from_float(value) - base for value, base in zip(point, origin))
-            twice_area += previous[0] * current[1] - previous[1] * current[0]
-            previous = current
+            shift_x = max(shift_x, x.as_integer_ratio()[1].bit_length() - 1)
+            shift_y = max(shift_y, y.as_integer_ratio()[1].bit_length() - 1)
+
+    def scaled(value, shift):
+        numerator, denominator = value.as_integer_ratio()
+        return numerator << (shift + 1 - denominator.bit_length())
+
+    origin_x, origin_y = scaled(first[0], shift_x), scaled(first[1], shift_y)
+    previous_x = previous_y = twice_area = 0
+    for index, step in enumerate(chain["ordered_sources"]):
+        for point_index, (x, y) in enumerate(_traversal_points(step, xy_by_source)):
+            _periodic_checkpoint(index * 2 + point_index, checkpoint)
+            current_x, current_y = scaled(x, shift_x) - origin_x, scaled(y, shift_y) - origin_y
+            twice_area += previous_x * current_y - previous_y * current_x
+            previous_x, previous_y = current_x, current_y
     # The final join to the local origin contributes exactly zero.
-    return twice_area / 2
+    return Fraction(twice_area, 1 << (shift_x + shift_y + 1))
 
 
 def _finite_fraction_float(value):
@@ -566,8 +578,10 @@ def _line_chord(chain, xy_by_source):
     return start, end, dx, dy
 
 
-def _apply_closed_orientation(chain, xy_by_source, target, checkpoint):
+def _apply_closed_orientation(chain, xy_by_source, target, checkpoint, *, compact=False):
     if target == "retained":
+        if compact:
+            return False, None
         return False, {
             "policy": target, "signed_area_px2": None, "signed_area_exact": None,
             "observed": "not_evaluated", "action": "retained",
@@ -597,6 +611,8 @@ def _apply_closed_orientation(chain, xy_by_source, target, checkpoint):
         reason = "closed_orientation_retained"
     else:
         reason = "closed_orientation_already_target"
+    if compact:
+        return reversed_chain, None
     after = -before if reversed_chain else before
     return reversed_chain, {
         "policy": target,
@@ -612,21 +628,7 @@ def _apply_closed_orientation(chain, xy_by_source, target, checkpoint):
     }
 
 
-def _apply_line_direction(chain, xy_by_source, degrees, checkpoint):
-    if degrees is None:
-        return False, {
-            "policy_degrees": None,
-            "action": "retained",
-            "reason": "line_direction_null",
-        }
-    start, end, dx, dy = _line_chord(chain, xy_by_source)
-    if dx == 0 and dy == 0:
-        return False, {
-            "policy_degrees": degrees,
-            "chord_px": [dx, dy],
-            "action": "retained",
-            "reason": "zero_first_last_chord_retained",
-        }
+def _direction_unit(degrees):
     # Canonical modulo is exact in the admitted binary64 degree value, so a
     # tiny negative angle is not rounded to360 by floating modulo addition.
     normalized = Fraction.from_float(float(degrees)) % 360
@@ -638,8 +640,27 @@ def _apply_line_direction(chain, xy_by_source, degrees, checkpoint):
         representative = normalized if normalized <= 180 else normalized - 360
         radians = math.radians(float(representative))
         unit = [math.cos(radians), math.sin(radians)]
-    dot = (Fraction.from_float(dx) * Fraction.from_float(unit[0]) +
-           Fraction.from_float(dy) * Fraction.from_float(unit[1]))
+    exact_x, exact_y = map(Fraction.from_float, unit)
+    return normalized, unit, exact_x, exact_y
+
+
+def _apply_line_direction(chain, xy_by_source, degrees, checkpoint, *, compact=False, prepared=None):
+    if degrees is None:
+        return False, None if compact else {
+            "policy_degrees": None,
+            "action": "retained",
+            "reason": "line_direction_null",
+        }
+    start, end, dx, dy = _line_chord(chain, xy_by_source)
+    if dx == 0 and dy == 0:
+        return False, None if compact else {
+            "policy_degrees": degrees,
+            "chord_px": [dx, dy],
+            "action": "retained",
+            "reason": "zero_first_last_chord_retained",
+        }
+    normalized, unit, exact_x, exact_y = _direction_unit(degrees) if prepared is None else prepared
+    dot = Fraction.from_float(dx) * exact_x + Fraction.from_float(dy) * exact_y
     if dot < 0:
         chain["ordered_sources"] = _reverse_steps(chain["ordered_sources"], checkpoint)
         action = "reversed"
@@ -650,6 +671,8 @@ def _apply_line_direction(chain, xy_by_source, degrees, checkpoint):
     else:
         action = "retained"
         reason = "positive_direction_dot"
+    if compact:
+        return action == "reversed", None
     return action == "reversed", {
         "policy_degrees": degrees,
         "first_screen_point": [start[0], start[1]],
@@ -713,20 +736,26 @@ def _source_length(xy):
     return length
 
 
-def _measure_chain(chain, xy_by_source, checkpoint):
-    rows = []
+def _chain_lengths(steps, xy_by_source, checkpoint):
+    lengths = []
     total = 0.0
-    for index, step in enumerate(chain["ordered_sources"]):
+    for index, step in enumerate(steps):
         _periodic_checkpoint(index, checkpoint)
         length = _source_length(xy_by_source[step["source_id"]])
-        rows.append((step, length))
+        lengths.append(length)
         total += length
         if not math.isfinite(total):
             _fail("NONFINITE_CHAIN_LENGTH", "$.xy_by_source")
+    return total, lengths
+
+
+def _measure_chain(chain, xy_by_source, checkpoint):
+    steps = chain["ordered_sources"]
+    total, lengths = _chain_lengths(steps, xy_by_source, checkpoint)
 
     prefix = 0.0
     measured = []
-    for index, (step, length) in enumerate(rows):
+    for index, (step, length) in enumerate(zip(steps, lengths)):
         _periodic_checkpoint(index, checkpoint)
         if total:
             c0 = prefix / total
@@ -815,6 +844,23 @@ def _finalize_chain(
     return result
 
 
+def _validate_tokens(token_map, chain_by_id, checkpoint):
+    for index, (parent_id, token) in enumerate(token_map.items()):
+        _periodic_checkpoint(index, checkpoint)
+        path = "$.policy.seam_tokens[" + parent_id + "]"
+        entry = chain_by_id.get(parent_id)
+        if entry is None:
+            _fail("UNKNOWN_SEAM_PARENT", path)
+        if not entry["chain"]["closed"]:
+            _fail("SEAM_TOKEN_ON_OPEN_CHAIN", path)
+        if token["source_id"] not in entry["source_ids"]:
+            _fail("SEAM_TOKEN_SOURCE", path, "token source is not in its parent chain")
+
+
+def _evidence_policy(policy, checkpoint):
+    return {**policy, "seam_tokens": _copy_seam_tokens(policy["seam_tokens"], checkpoint)}
+
+
 def plan_style_chains(
     chains,
     xy_by_source,
@@ -841,25 +887,7 @@ def plan_style_chains(
     ) = _validate_chains(chains, xy_by_source, checkpoint)
 
     token_map = normalized_policy["seam_tokens"]
-    for index, (parent_id, token) in enumerate(token_map.items()):
-        _periodic_checkpoint(index, checkpoint)
-        if parent_id not in chain_by_id:
-            _fail(
-                "UNKNOWN_SEAM_PARENT",
-                "$.policy.seam_tokens[" + parent_id + "]",
-            )
-        parent = chain_by_id[parent_id]["chain"]
-        if not parent["closed"]:
-            _fail(
-                "SEAM_TOKEN_ON_OPEN_CHAIN",
-                "$.policy.seam_tokens[" + parent_id + "]",
-            )
-        if token["source_id"] not in chain_by_id[parent_id]["source_ids"]:
-            _fail(
-                "SEAM_TOKEN_SOURCE",
-                "$.policy.seam_tokens[" + parent_id + "]",
-                "token source is not in its parent chain",
-            )
+    _validate_tokens(token_map, chain_by_id, checkpoint)
 
     policy_sha256 = _policy_fingerprint(normalized_policy, checkpoint)
     output_chains = []
@@ -1049,16 +1077,7 @@ def plan_style_chains(
     evidence = {
         "schema": "toon.autonomous-style-chain-policy-evidence.v1",
         "policy_schema": POLICY_SCHEMA,
-        "policy": {
-            "split_angle_degrees": normalized_policy["split_angle_degrees"],
-            "line_direction_degrees": normalized_policy[
-                "line_direction_degrees"
-            ],
-            "closed_orientation": normalized_policy["closed_orientation"],
-            "seam_tokens": _copy_seam_tokens(normalized_policy["seam_tokens"], checkpoint),
-            "min_length_px": normalized_policy["min_length_px"],
-            "link_length_px": 0,
-        },
+        "policy": _evidence_policy(normalized_policy, checkpoint),
         "policy_sha256": policy_sha256,
         "parents": parent_evidence,
         "counts": {
@@ -1100,3 +1119,94 @@ def plan_style_chains(
         "suppressed_sources": suppressed_sources,
         "evidence": evidence,
     }
+
+
+def _linked_phase_spans(chains, source_xy, ordinals, policy, *, include_arc, checkpoint):
+    """Production-only policy over the linker's owned, validated geometry.
+
+    The linker already establishes source conservation, finite binary64 point
+    pairs, orientations, and the chain/step schema. Final drawing consumes
+    source-order phases, activity and policy counts. No final policy IDs or
+    per-turn audit dictionaries cross this boundary.
+    """
+    checkpoint()
+    normalized = _checked_policy(policy, checkpoint)
+    token_map = normalized["seam_tokens"]
+    token_owners = {}
+    chain_ids = set()
+    for index, chain in enumerate(chains):
+        _periodic_checkpoint(index, checkpoint)
+        chain_id = chain["chain_id"]
+        if chain_id in chain_ids:
+            _fail("DUPLICATE_CHAIN_ID", f"$.chains[{index}].chain_id")
+        chain_ids.add(chain_id)
+        if chain_id in token_map:
+            ids = set()
+            for ordinal, step in enumerate(chain["ordered_sources"]):
+                _periodic_checkpoint(ordinal, checkpoint)
+                ids.add(step["source_id"])
+            token_owners[chain_id] = {"chain": chain, "source_ids": ids}
+    _validate_tokens(token_map, token_owners, checkpoint)
+
+    source_count = len(ordinals)
+    phases = [None] * source_count
+    active = [False] * source_count
+    arcs = [None] * source_count if include_arc else None
+    collapsed_arc = False
+    output_count = active_count = seen = 0
+    split_count = reversed_count = seam_count = suppressed_count = 0
+    angle = normalized["split_angle_degrees"]
+    direction = normalized["line_direction_degrees"]
+    direction_unit = None if direction is None else _direction_unit(direction)
+    orientation = normalized["closed_orientation"]
+    minimum = normalized["min_length_px"]
+
+    for parent in chains:
+        checkpoint()
+        fragments, split = _split_chain(parent, source_xy, angle, checkpoint, compact=True)
+        token = token_map.get(parent["chain_id"])
+        if token is not None and (len(fragments) != 1 or not fragments[0]["closed"]):
+            _fail("SEAM_TOKEN_ON_SPLIT_OPEN_CHAIN", "$.policy.seam_tokens[" + parent["chain_id"] + "]",
+                  "a closed parent split into open fragments cannot retain a seam token")
+        output_count += len(fragments)
+        if split:
+            split_count += len(fragments)
+        for fragment_index, chain in enumerate(fragments):
+            _periodic_checkpoint(fragment_index, checkpoint)
+            if chain["closed"]:
+                reversed_count += _apply_closed_orientation(chain, source_xy, orientation, checkpoint, compact=True)[0]
+                if token is not None:
+                    seam_count += _rotate_closed_to_token(chain, token, checkpoint)[0]
+            else:
+                reversed_count += _apply_line_direction(chain, source_xy, direction, checkpoint,
+                                                         compact=True, prepared=direction_unit)[0]
+            steps = chain["ordered_sources"]
+            total, lengths = _chain_lengths(steps, source_xy, checkpoint)
+            retained = total >= minimum
+            active_count += retained
+            if not retained:
+                suppressed_count += len(steps)
+
+            prefix = 0.0
+            for index, (step, length) in enumerate(zip(steps, lengths)):
+                _periodic_checkpoint(index, checkpoint)
+                ordinal = ordinals[step["source_id"]]
+                if phases[ordinal] is not None:
+                    raise AssertionError("internal source disposition invariant failed")
+                end = prefix + length
+                c0, c1 = (prefix / total, end / total) if total else (0.0, 0.0)
+                reverse = step["orientation"] == "reverse"
+                phases[ordinal] = (c1, c0) if reverse else (c0, c1)
+                active[ordinal] = retained
+                if include_arc:
+                    collapsed_arc |= length > 0 and end == prefix
+                    arcs[ordinal] = (end, prefix) if reverse else (prefix, end)
+                prefix = end
+                seen += 1
+    if seen != source_count:
+        raise AssertionError("internal source disposition invariant failed")
+    counts = dict(input_sources=source_count, input_chains=len(chains), output_chains=output_count,
+                  active_chains=active_count, suppressed_chains=output_count-active_count,
+                  split_output_chains=split_count, reversed_chains=reversed_count,
+                  seam_token_rotations=seam_count, source_spans=seen, suppressed_sources=suppressed_count)
+    return phases, active, arcs, collapsed_arc, counts, _evidence_policy(normalized, checkpoint)

@@ -15,6 +15,7 @@ in-place inside the `UI` region `POST_PIXEL` pass — ZERO floating boxes obstru
   survives `File -> Open` / `.blend` loads via `sys.modules` process-wide singleton state.
 """
 
+import os
 from pathlib import Path
 import re
 import struct
@@ -34,10 +35,15 @@ from .theme_tokens import PLUGIN_ORDER, THEMES, get_theme
 _RUNTIME_MOD_NAME = "__blender_ai_ui_kit_shared_runtime_v1__"
 _DOCK_ATTR = "sidebar_dock_state"
 
+_FONT_NAMES = (
+    'msyhbd.ttc',
+    'msyh.ttc',
+    'simhei.ttf',
+)
+_WINDOWS_DIR = os.environ.get("WINDIR") or os.environ.get("SystemRoot")
 _FONT_CANDIDATES = (
-    r"C:\Windows\Fonts\msyhbd.ttc",
-    r"C:\Windows\Fonts\msyh.ttc",
-    r"C:\Windows\Fonts\simhei.ttf",
+    tuple(str(Path(_WINDOWS_DIR) / "Fonts" / name) for name in _FONT_NAMES)
+    if _WINDOWS_DIR else ()
 )
 
 

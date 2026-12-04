@@ -13,42 +13,106 @@ def build_bvh(meshes, leaf_size=8):
         try:next(job)
         except StopIteration as done:return done.value
 
-def build_bvh_steps(meshes, leaf_size=8):
-    triangles=[];tags=[]
-    for mesh in meshes:
-        triangles.append(mesh.vertices[mesh.triangles])
-        tags.append(np.arange(len(mesh.triangles),dtype=np.int32)+mesh.face_offset)
-        yield dict(stage='visibility-input',meshes_done=len(triangles))
-    vertices=np.concatenate(triangles) if triangles else np.empty((0,3,3),np.float32)
-    tags=np.concatenate(tags) if tags else np.empty(0,np.int32)
-    low=vertices.min(axis=1) if len(vertices) else np.empty((0,3))
-    high=vertices.max(axis=1) if len(vertices) else np.empty((0,3))
-    centers=(low+high)*.5
-    nodes=[];order=[];visits=0
+def build_bvh_steps(meshes, leaf_size=8, *, refit_cache=None):
+    if refit_cache is not None and sum(len(mesh.triangles) for mesh in meshes) >= 4096:
+        return (yield from refit_cache.build_steps(meshes, leaf_size, _build_median_steps))
+    return (yield from _build_median_steps(meshes, leaf_size))
 
-    def split(indices,depth):
-        nonlocal visits
-        visits+=1
-        if visits%128==0:yield dict(stage='visibility-tree',nodes=visits)
-        if depth>=31:raise ValueError('Visibility BVH exceeds traversal stack')
-        index=len(nodes);node=np.zeros((2,4),np.float32);nodes.append(node)
-        node[0,:3]=low[indices].min(axis=0);node[1,:3]=high[indices].max(axis=0)
-        if len(indices)<=leaf_size:
-            node[0,3]=len(order);node[1,3]=-len(indices);order.extend(indices)
-        else:
-            axis=np.ptp(centers[indices],axis=0).argmax()
-            pivot=len(indices)//2
-            ranked=indices[np.argpartition(centers[indices,axis],pivot)]
-            node[0,3]=yield from split(ranked[:pivot],depth+1)
-            node[1,3]=yield from split(ranked[pivot:],depth+1)
-        return index
 
-    if len(vertices):yield from split(np.arange(len(vertices)),0)
-    order=np.asarray(order,np.int32)
-    packed=np.ones((len(order),3,4),np.float32)
-    packed[:,:,:3]=vertices[order]
-    packed[:,0,3]=tags[order]
-    return np.asarray(nodes,np.float32).reshape((-1,4)),packed.reshape((-1,4))
+def _build_median_steps(meshes, leaf_size=8, publish_layout=None):
+    """Build the same median tree, batching equal-size partitions by level.
+
+    Child-node indices and primitive ranges follow depth-first layout so the
+    existing GPU traversal and its priority rules get the original tables.
+    """
+    if leaf_size < 1:
+        raise ValueError('Visibility BVH leaf size must be positive')
+    from functools import lru_cache
+
+    @lru_cache(maxsize=None)
+    def subtree_size(count):
+        if count <= leaf_size:
+            return 1
+        half = count // 2
+        return 1 + subtree_size(half) + subtree_size(count - half)
+
+    count = sum(len(mesh.triangles) for mesh in meshes)
+    if not count:
+        return np.empty((0, 4), np.float32), np.empty((0, 4), np.float32)
+    if (count - 1).bit_length() - (leaf_size.bit_length() - 1) >= 31:
+        raise ValueError('Visibility BVH exceeds traversal stack')
+    vertices = np.empty((count, 3, 3), np.float32)
+    tags = np.empty(count, np.int32)
+    first = 0
+    for number, mesh in enumerate(meshes, 1):
+        end = first + len(mesh.triangles)
+        vertices[first:end] = mesh.vertices[mesh.triangles]
+        tags[first:end] = np.arange(len(mesh.triangles), dtype=np.int32) + mesh.face_offset
+        first = end
+        yield dict(stage='visibility-input', meshes_done=number)
+    low = vertices.min(axis=1)
+    high = vertices.max(axis=1)
+    centers = np.ascontiguousarray(((low + high) * .5).T)
+    nodes = np.empty((subtree_size(count), 2, 4), np.float32)
+    order = np.arange(count, dtype=np.int32)
+    # Each group shares a span length. Splits operate on disjoint in-place
+    # spans, independent of the order in which the groups are visited.
+    pending = [(count, np.array([0], np.intp), np.array([0], np.intp))]
+    parents = []
+    visits = 0
+    while pending:
+        length, starts, node_ids = pending.pop()
+        half = length // 2
+        left = node_ids + 1
+        if length > leaf_size:
+            right = left + subtree_size(half)
+            if length == 2 * half:
+                pending.append((half, np.concatenate((starts, starts + half)),
+                                np.concatenate((left, right))))
+            else:
+                pending.append((half, starts, left))
+                pending.append((length - half, starts + half, right))
+        stride = max(1, 65536 // length)
+        offsets = np.arange(length, dtype=np.intp)
+        for first_row in range(0, len(starts), stride):
+            chunk = slice(first_row, first_row + stride)
+            rows = node_ids[chunk]
+            columns = starts[chunk, None] + offsets
+            ids = order[columns]
+            if length <= leaf_size:
+                nodes[rows, 0, :3] = low[ids].min(axis=1)
+                nodes[rows, 1, :3] = high[ids].max(axis=1)
+                nodes[rows, 0, 3] = starts[chunk]
+                nodes[rows, 1, 3] = -length
+            else:
+                spans = np.empty((len(rows), 3), np.float32)
+                for axis in range(3):
+                    spans[:, axis] = np.ptp(centers[axis][ids], axis=1)
+                axes = spans.argmax(axis=1)
+                coord = centers[axes[:, None], ids]
+                ranked = np.argpartition(coord, half, axis=1)
+                order[columns] = np.take_along_axis(ids, ranked, axis=1)
+                nodes[rows, 0, 3] = left[chunk]
+                nodes[rows, 1, 3] = right[chunk]
+                parents.append((rows, left[chunk], right[chunk]))
+            visits += len(rows)
+            yield dict(stage='visibility-tree', nodes=visits)
+    # Every child covers exactly the original partition, including triangles
+    # outside the view. Refit its parent once from the two child bounds.
+    del low, high, centers
+    for rows, left_rows, right_rows in reversed(parents):
+        nodes[rows, 0, :3] = np.minimum(nodes[left_rows, 0, :3], nodes[right_rows, 0, :3])
+        nodes[rows, 1, :3] = np.maximum(nodes[left_rows, 1, :3], nodes[right_rows, 1, :3])
+    packed = np.ones((count, 3, 4), np.float32)
+    for start in range(0, count, 65536):
+        block = slice(start, start + 65536)
+        ids = order[block]
+        packed[block, :, :3] = vertices[ids]
+        packed[block, 0, 3] = tags[ids]
+        yield dict(stage='visibility-pack', triangles=min(start + 65536, count))
+    if publish_layout is not None:
+        publish_layout(order, nodes)
+    return nodes.reshape((-1, 4)), packed.reshape((-1, 4))
 
 
 GLSL = '''
@@ -112,7 +176,9 @@ int lineState(vec2 center,vec3 point,vec2 support){
                 if(v<0.0 || u+v>1.0)continue;
                 float t=dot(e2,q)/det;
                 if(t>=0.0 && t<limit){
-                    vec4 policy=alphaPolicy<0.0?vec4(0.0):tableValue(lineFunctionPolicies,int(alphaPolicy)+int(first.w));
+                    // Without a policy table every accepted hit is an ordinary occluder.
+                    if(alphaPolicy<0.0)return 0;
+                    vec4 policy=tableValue(lineFunctionPolicies,int(alphaPolicy)+int(first.w));
                     if(policy.y>0.5)return 2;
                     if(policy.x<0.5)blocked=true;
                 }

@@ -66,19 +66,22 @@ def migrate(document,recipe,updates):
     return candidate,plan,bindings,dict(groups=list(seen),order=order,protected_source_identity_exact=True)
 
 def checked_meta(meta,count):
+    from .material_arrays import uniform
     need(type(meta) is dict and set(meta)=={'objects','collections','materials'},'Missing captured selector identities')
     for kind in ('objects','collections'):
         need(type(meta[kind]) in (list,tuple) and all(type(x) is str for x in meta[kind]),'Invalid captured selector identities')
     values=np.asarray(meta['materials'])
     need(values.shape==(count,) and values.dtype.kind in 'US','Invalid captured material selector identities')
-    return dict(objects=list(meta['objects']),collections=list(meta['collections']),materials=values.copy())
+    detached = np.broadcast_to(values[:1].copy(), values.shape) if uniform(values) else values.copy()
+    return dict(objects=list(meta['objects']),collections=list(meta['collections']),materials=detached)
 
 def face_membership(name,face_names,group,meta=None):
     """One predicate used by boundary, phase and both intersection consumers."""
+    from .material_arrays import membership
     get=group.get if isinstance(group,dict) else lambda k,default=None:getattr(group,k,default)
     selection=get('selection')
     if selection is None:
-        return name in get('object_ids'),np.isin(face_names,get('material_names'))
+        return name in get('object_ids'),membership(face_names,get('material_names'))
     need(meta is not None,'Explicit selectors require captured datablock identities')
     whole=bool(set(selection['objects'])&set(meta['objects']) or set(selection['collections'])&set(meta['collections']))
-    return whole,np.isin(meta['materials'],selection['materials'])
+    return whole,membership(meta['materials'],selection['materials'])

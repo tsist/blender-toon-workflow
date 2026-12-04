@@ -186,17 +186,44 @@ def validate_receipt(data):
     return len(data['policies'])
 
 
-def _target_rows(layer, by_material, policies, first=0, end=None):
+def _triangle_materials(geometry, policies):
+    """Map global support IDs to the small set of authored ink materials."""
+    import numpy as np
+    keys = sorted({_json(row['policy']['material']) for row in policies})
+    palette = np.asarray(keys, dtype=str)
+    # Render geometry assigns exact positive float32 support IDs consecutively.
+    size = max((mesh.face_offset + len(mesh.triangle_polygons) for mesh in geometry.meshes), default=1)
+    table = np.zeros(size, np.uint16)
+    for mesh in geometry.meshes:
+        meta = getattr(mesh, 'selector_meta', None)
+        _need(meta is not None, 'Material line colors require captured material identities')
+        if not keys or not len(mesh.triangle_polygons):
+            continue
+        names = np.asarray(meta['materials'])
+        positions = np.minimum(np.searchsorted(palette, names), len(keys) - 1)
+        codes = np.where(palette[positions] == names, positions + 1, 0).astype(np.uint16)
+        start = mesh.face_offset
+        table[start:start + len(mesh.triangle_polygons)] = codes[mesh.triangle_polygons]
+    return table, {key: index + 1 for index, key in enumerate(keys)}
+
+
+def _target_rows(layer, binding, policies, first=0, end=None):
     import numpy as np
     end=len(layer['world']) if end is None else end
     count=end-first;used=np.zeros(count,bool);rows=np.zeros((count,4),np.float32);counts={}
+    table, codes = binding
+    support = np.asarray(layer['supports'][first:end])
+    valid = (support > 0) & (support < len(table))
+    ids = np.where(valid, support, 0).astype(np.intp)
+    material = np.where(support == ids, table[ids], 0)
+    categories = layer['category_bits'][first:end].astype(np.int64)
     for policy_index,row in enumerate(policies):
         p=row['policy'];counts[p['id']]=0
         if p['groups'] and layer.get('group_id') not in p['groups']:continue
         if p['amount']==0:continue
         bits=sum(BITS[CATEGORIES.index(c)] for c in p['categories'])
-        mask=(~used & ((layer['category_bits'][first:end].astype(np.int64)&bits)!=0)
-              & np.isin(layer['supports'][first:end],by_material.get(_json(p['material']),[])).any(axis=1))
+        mask=(~used & ((categories & bits)!=0)
+              & (material == codes[_json(p['material'])]).any(axis=1))
         rows[mask,:3]=[-float(policy_index+1),0.,0.] if p['source']['kind']=='UV_IMAGE' else row['target_rgb']
         rows[mask,3]=p['amount']
         counts[p['id']]=int(np.count_nonzero(mask));used|=mask
@@ -207,14 +234,7 @@ def apply(geometry, layers, resolved):
     if resolved is None: return layers, None
     import numpy as np
     validate_receipt(resolved)
-    tags={}
-    for mesh in geometry.meshes:
-        meta=getattr(mesh,'selector_meta',None)
-        _need(meta is not None, 'Material line colors require captured material identities')
-        for ti,polygon in enumerate(mesh.triangle_polygons):
-            tags[ti+mesh.face_offset]=str(meta['materials'][polygon])
-    by_material={}
-    for tag,material in tags.items(): by_material.setdefault(material,[]).append(tag)
+    binding = _triangle_materials(geometry, resolved['policies'])
     from . import line_image_source
     runtime=line_image_source.build(geometry,resolved)
     counts={r['policy']['id']:0 for r in resolved['policies']}
@@ -222,12 +242,12 @@ def apply(geometry, layers, resolved):
         count=len(layer['world'])
         if not count: continue
         _need('supports' in layer and 'category_bits' in layer, 'Material line colors require PRESET source provenance')
-        _,matched=_target_rows(layer,by_material,resolved['policies'])
+        _,matched=_target_rows(layer,binding,resolved['policies'])
         for key,n in matched.items():counts[key]+=n
         # Dictionaries survive native category selection unchanged. Resolve
         # against that selection's actual supports at batch time; no new
         # per-primitive array can become misaligned after element filtering.
-        layer['_toon_material_color_binding']=(by_material,resolved['policies'])
+        layer['_toon_material_color_binding']=(binding,resolved['policies'])
         if runtime is not None:layer['_toon_material_uv_runtime']=runtime
     report=dict(resolved=resolved,matched_primitives=counts)
     if runtime is not None:report['uv_sources']=runtime['receipt']
@@ -235,61 +255,44 @@ def apply(geometry, layers, resolved):
 
 
 def renderer_class(base, *, uv_runtime=None):
-    """Private uniform stage after GPU brush color, without extra samplers.
-
-    Consecutive equal-color runs retain primitive order and the same layer
-    maximum-alpha buffer. They do not split/reclassify geometric source rows.
-    """
-    import types
+    """Carry the resolved author material color on each primitive."""
     import numpy as np
-    native_init,native_render=base.__init__,base.render_steps
-    init_globals=dict(native_init.__globals__);render_globals=dict(native_render.__globals__)
-    original_shader=init_globals['_shader'];original_batch=render_globals['_line_batch'];injected=[0]
-    marker='if(brushEffectId>=0.0)rgb=authoredBrushColor(rgb,t,samplePosition);'
-    texture=None
+    texture = None
     if uv_runtime is not None:
         from .backend import pencil
-        texture=pencil('drawing').Renderer._alpha_texture(uv_runtime['table'])
-    def shader(*args,**kwargs):
-        args=list(args)
-        if len(args)>=4 and marker in args[3]:
-            _need(args[3].count(marker)==1,'Material color fragment seam changed')
-            args[1]=list(args[1])+[('VEC4','toonMaterialColor')]
-            blend='if(depthRange.z<0.5 && toonMaterialColor.a>0.0)rgb=mix(rgb,toonMaterialColor.rgb,toonMaterialColor.a);'
+        texture = pencil('drawing').Renderer._alpha_texture(uv_runtime['table'])
+
+    class MaterialInkRenderer(base):
+        line_fields = (*base.line_fields, ('VEC4', 'toonMaterialColor'))
+
+        def build_line_shader(self, inputs, constants, vertex, fragment, interface, samplers, **options):
+            marker = 'if(brushEffectId>=0.0)rgb=authoredBrushColor(rgb,t,samplePosition);'
+            _need(fragment.count(marker) == 1, 'Material color fragment seam changed')
+            target = 'toonMaterialColor.rgb'
             if texture is not None:
                 from .line_image_source import GLSL
-                args[3]=args[3].replace('void main(){',GLSL+'\nvoid main(){',1)
-                blend='if(depthRange.z<0.5 && toonMaterialColor.a>0.0){vec3 target=toonMaterialColor.r<0.0?toonInkImageColor(int(-toonMaterialColor.r)-1,point,supports):toonMaterialColor.rgb;rgb=mix(rgb,target,toonMaterialColor.a);}'
-                samplers=list(args[5] if len(args)>5 else kwargs.get('samplers',()))
-                native=['triangleWorld','bvhNodes','sourceAlphaReferences','sourceAlphaKnots','lineFunctionPolicies','brushEffectRecords','brushEffectPixels']
-                _need(samplers in (native,native+['managedEyeTriangles']),'UV source sampler layout changed')
-                samplers.insert(7,'toonInkUV')
-                if len(args)>5:args[5]=samplers
-                else:kwargs['samplers']=samplers
-            args[3]=args[3].replace(marker,marker+'\n                '+blend,1)
-            injected[0]+=1
-        return original_shader(*args,**kwargs)
-    class Batch:
-        def __init__(self,items):self.items=items
-        def draw(self,real_shader):
-            if texture is not None:real_shader.uniform_sampler('toonInkUV',texture)
-            for color,batch in self.items:
-                real_shader.uniform_float('toonMaterialColor',color)
-                batch.draw(real_shader)
-    def line_batch(real_shader,layer,alpha_ids,matrix,first,end):
-        binding=layer.get('_toon_material_color_binding')
-        rows=(_target_rows(layer,*binding,first,end)[0] if binding is not None
-              else np.zeros((end-first,4),np.float32))
-        cuts=np.r_[0,np.flatnonzero(np.any(rows[1:]!=rows[:-1],axis=1))+1,len(rows)]
-        return Batch([(tuple(rows[a]),original_batch(real_shader,layer,alpha_ids,matrix,first+int(a),first+int(b)))
-                      for a,b in zip(cuts[:-1],cuts[1:]) if b>a])
-    init_globals['_shader']=shader;render_globals['_line_batch']=line_batch
-    initialize=types.FunctionType(native_init.__code__,init_globals,native_init.__name__,native_init.__defaults__,native_init.__closure__)
-    initialize.__kwdefaults__=native_init.__kwdefaults__
-    render=types.FunctionType(native_render.__code__,render_globals,native_render.__name__,native_render.__defaults__,native_render.__closure__)
-    render.__kwdefaults__=native_render.__kwdefaults__
-    return type('ToonMaterialInkRenderer',(base,),dict(__init__=initialize,render_steps=render,_toon_material_injected=injected,_toon_uv_texture=texture))
+                fragment = fragment.replace('void main(){', GLSL + '\nvoid main(){', 1)
+                samplers = [*samplers, 'toonInkUV']
+                target = '(toonMaterialColor.r<0.0?toonInkImageColor(int(-toonMaterialColor.r)-1,point,supports):toonMaterialColor.rgb)'
+            color_stage = 'if(depthRange.z<0.5 && toonMaterialColor.a>0.0)rgb=mix(rgb,' + target + ',toonMaterialColor.a);'
+            fragment = fragment.replace(marker, marker + '\n' + color_stage, 1)
+            shader = super().build_line_shader(inputs, constants, vertex, fragment, interface, samplers, **options)
+            self._toon_material_ink = True
+            return shader
+
+        def extra_columns(self, layer, first, end):
+            binding = layer.get('_toon_material_color_binding')
+            colors = (_target_rows(layer, *binding, first, end)[0] if binding is not None
+                      else np.zeros((end-first, 4), np.float32))
+            return (*super().extra_columns(layer, first, end), colors)
+
+        def bind_line_samplers(self, shader):
+            super().bind_line_samplers(shader)
+            if texture is not None:
+                shader.uniform_sampler('toonInkUV', texture)
+
+    return MaterialInkRenderer
 
 
 def verify_renderer(renderer):
-    _need(getattr(renderer,'_toon_material_injected',None)==[1], 'Expected one material color shader stage')
+    _need(getattr(renderer, '_toon_material_ink', False), 'Missing material color shader in the joint renderer')

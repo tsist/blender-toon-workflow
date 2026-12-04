@@ -16,8 +16,6 @@ Toon 0.29 开发增量，目标环境 Blender 5.2.1 / 9e2066aef7ef、EEVEE。单
 
 ## 固定发影
 
-参考爱音11的原节点图，固定阴影取旧遮罩 Blue；Blue=1 强制进入暗部，Blue=0 保持受光。旧 v1 层插在 ShaderToRGB Color → ColorRamp Fac，Light'=Light*(1-strength*B)，只保留历史读取/更新/移除。当前新 v2 层插在 ColorRamp Color → Emission Color，在打光色之后正片叠底：C_out=C_dynamic*(1-strength*B*(1-tint))。两层阴影重叠时继续相乘压暗；强度1、遮罩白时为 C_dynamic*tint。不移植旧整组，不替换 ART 法向、原色表或已有光带 Red 遮罩。当前旧图按原 sRGB 语义使用；擅改 Non-Color 会改变灰度。
-
 在活动头发槽选择对应前/后发旧遮罩与明确 UV，添加后强度默认 0；显式提高后启用。提供读取、更新、移除，移除恢复原连接。固定发影只控制基础色阶；高光光带仍是独立艺术层，不把固定阴影自动等同于高光抑制。
 
 API：hair_fixed_shadow.attach / validate / update_strength / update / remove。新建默认v2，tint为线性RGB；旧v1不自动迁移，显式移除再新建。材质独占、图像源与实际像素、UV、图结构、绑定和强度都受校验，手改冲突明确拒绝，不重签掩盖。RENDER 捕获核图像/参数与 UV 的冻结一致性。

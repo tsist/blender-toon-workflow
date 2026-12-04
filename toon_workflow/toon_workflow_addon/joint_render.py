@@ -14,6 +14,7 @@ import uuid
 
 from . import joint_sampling
 from .backend import pencil
+from ..toon_viewport_preview import _candidate_runtime
 
 
 def _progress_callback(root, progress, *, clock=time.perf_counter):
@@ -64,7 +65,9 @@ def _geometry_identity(geometry):
         for name in ('vertices', 'triangles', 'edges', 'triangle_polygons', 'face_material'):
             value = getattr(mesh, name)
             digest.update(str(value.shape).encode('ascii'))
-            digest.update(value.tobytes())
+            # hashlib reads the bytes of ordinary C-order capture arrays
+            # directly. Preserve logical C order for strided input.
+            digest.update(value if value.flags.c_contiguous else value.tobytes())
     return digest.hexdigest()
 
 
@@ -359,7 +362,11 @@ def _beauty(scene, layer, path, width, height, *, capture=None):
     return pixels
 
 
-def _line(scene, layer, progress, expected_geometry=None, *, include_bundle=False, finish_receipt=None, cast_art_receipt=None, sdf_receipt=None, hm_receipt=None, boundary_receipt=None):
+def _line(scene, layer, progress, expected_geometry=None, *, include_bundle=False, finish_receipt=None, cast_art_receipt=None, sdf_receipt=None, hm_receipt=None, boundary_receipt=None, connectivity_cache=None, intersection_cache=None, one_shot_authoritative=None):
+    if one_shot_authoritative is None:
+        # A standalone line has no later use for borrow proofs.
+        one_shot_authoritative = (connectivity_cache is None and intersection_cache is None
+                                  and expected_geometry is None)
     camera, render_geometry = pencil('camera'), pencil('render_geometry')
     def capture(depsgraph, override):
         if finish_receipt is not None:
@@ -375,7 +382,8 @@ def _line(scene, layer, progress, expected_geometry=None, *, include_bundle=Fals
             _verify_cast_art_render(cast_art_receipt, depsgraph)
         _verify_sdf_v2_render(sdf_receipt, depsgraph)
         _verify_sdf_materials(sdf_receipt)
-        geometry = render_geometry.capture(depsgraph)
+        geometry = _candidate_runtime.capture_line(render_geometry.capture, depsgraph,
+            connectivity_cache=connectivity_cache, one_shot=one_shot_authoritative)
         identity = _geometry_identity(geometry)
         if expected_geometry is not None and identity != expected_geometry:
             raise ValueError('Frozen RENDER geometry changed before line drawing')
@@ -383,7 +391,8 @@ def _line(scene, layer, progress, expected_geometry=None, *, include_bundle=Fals
         from .joint_line_adapter import draw_bundle
         from . import eye_overlays
         eye_layers = eye_overlays.collect(scene)
-        bundle = draw_bundle(geometry, frame, scene, depsgraph.scene_eval, progress)
+        options = {} if intersection_cache is None else {'intersection_cache': intersection_cache}
+        bundle = draw_bundle(geometry, frame, scene, depsgraph.scene_eval, progress, **options)
         if boundary_receipt is not None:
             band_boundary_witness.verify_render(boundary_receipt,depsgraph)
         result = (bundle['pixels'], frame['metadata'], identity)
@@ -409,7 +418,8 @@ def _run_render_callback(scene, layer, callback):
                     raise ValueError('Expected the requested RENDER view layer')
                 if result:
                     raise ValueError('Unexpected repeated render callback')
-                result['value'] = callback(depsgraph, self.camera_override)
+                with _candidate_runtime.render_job():
+                    result['value'] = callback(depsgraph, self.camera_override)
                 tile = self.begin_result(0, 0, 1, 1, layer=layer.name)
                 tile.layers[0].passes['Combined'].rect = np.zeros((1, 4), np.float32)
                 self.end_result(tile)
@@ -430,7 +440,7 @@ def _run_render_callback(scene, layer, callback):
         bpy.utils.unregister_class(JointCapture)
 
 
-def _freeze_render_frame(scene, layer):
+def _freeze_render_frame(scene, layer, *, connectivity_cache=None):
     """Preserve evaluated local mesh data and arbitrary world affine matrices.
 
     A private identity parent plus an explicit parent-inverse matrix avoids
@@ -548,7 +558,7 @@ def _freeze_render_frame(scene, layer):
                     **{key:actual[key] for key in ('profile','owner','target','material','sdf_owner',
                         'modifier_uid','uv_name','fields','channel','settings','image')},
                     status='valid', descriptor_before=actual, _material=material))
-        geometry = render_geometry.capture(depsgraph)
+        geometry = render_geometry.capture(depsgraph, connectivity_cache=connectivity_cache)
         frame = camera.capture_render(depsgraph.scene_eval, depsgraph, camera=override)
         seen = set()
         for instance in depsgraph.object_instances:
@@ -870,7 +880,8 @@ def _shift_projection(camera, scene, layer, baseline, offset, width, height):
 
 
 def render(scene, layer, output_directory, *, samples_per_axis=2,
-           memory_budget_bytes=512*1024*1024, lighting_samples=64, progress=None):
+           memory_budget_bytes=512*1024*1024, lighting_samples=64, progress=None,
+           _connectivity_cache=None):
     """Run in a disposable background process, save authoring and output bundle.
 
     The caller must provide a new absolute directory in an existing parent.
@@ -966,11 +977,12 @@ def render(scene, layer, output_directory, *, samples_per_axis=2,
     author_capture=dict(objects=region_objects) if regional else None
     checkpoint('AUTHOR_REFERENCE')
     author_beauty = _beauty(scene, layer, root/'author-reference.exr', width, height,capture=author_capture)
-    author_line, author_camera, author_geometry, author_bundle = _line(scene, layer, checkpoint, include_bundle=True)
+    author_line, author_camera, author_geometry, author_bundle = _line(scene, layer, checkpoint, include_bundle=True,
+        connectivity_cache=_connectivity_cache)
     author_style = author_bundle['style']
     element_config = author_bundle['element_config']
     checkpoint('FREEZING_RENDER_GEOMETRY')
-    frozen = _freeze_render_frame(scene, layer)
+    frozen = _freeze_render_frame(scene, layer, connectivity_cache=_connectivity_cache)
     if head_normal_config is not None:
         visible_owners={row['owner'] for row in frozen['artistic_normals']['targets']}
         for binding in head_normal_config['bindings']:
@@ -990,13 +1002,16 @@ def render(scene, layer, output_directory, *, samples_per_axis=2,
         raise ValueError('Eye-layer shader/binding changed during frame freezing')
     scene.render.engine = 'BLENDER_EEVEE'
     checkpoint('FROZEN_REFERENCE')
+    from .joint_line_adapter import FrameIntersectionCache
+    frozen_intersections = FrameIntersectionCache()
     frozen_capture=dict(objects=region_objects) if regional else None
     frozen_beauty = _beauty(scene, layer, root/'frozen-reference.exr', width, height,capture=frozen_capture)
     if regional and not np.array_equal(author_capture['mask'],frozen_capture['mask']):
         raise ValueError('Freezing changed actual regional RENDER coverage')
     frozen_line, _, _, frozen_bundle = _line(scene, layer, checkpoint, frozen['geometry_sha256'], include_bundle=True,
         finish_receipt=frozen['cel_finish'],cast_art_receipt=frozen['cast_art'],sdf_receipt=frozen['face_sdf'],
-        hm_receipt=frozen['hair_map'],boundary_receipt=frozen.get('band_boundary'))
+        hm_receipt=frozen['hair_map'],boundary_receipt=frozen.get('band_boundary'),connectivity_cache=_connectivity_cache,
+        intersection_cache=frozen_intersections)
     reference = dict(beauty_exact=bool(np.array_equal(author_beauty, frozen_beauty)),
         line_exact=bool(np.array_equal(author_line, frozen_line)),
         beauty_max_error=float(np.max(abs(author_beauty-frozen_beauty))),
@@ -1040,7 +1055,8 @@ def render(scene, layer, output_directory, *, samples_per_axis=2,
         beauty = _beauty(scene, layer, beauty_path, width, height,capture=sample_capture)
         line, sample_camera, _, bundle = _line(scene, layer, checkpoint, frozen['geometry_sha256'], include_bundle=True,
             finish_receipt=frozen['cel_finish'],cast_art_receipt=frozen['cast_art'],sdf_receipt=frozen['face_sdf'],
-            hm_receipt=frozen['hair_map'],boundary_receipt=frozen.get('band_boundary'))
+            hm_receipt=frozen['hair_map'],boundary_receipt=frozen.get('band_boundary'),connectivity_cache=_connectivity_cache,
+            intersection_cache=frozen_intersections)
         verify_material_colors(bundle)
         if bundle['element_config'] != element_config:
             raise ValueError('Author element configuration changed within a frozen frame')
@@ -1055,6 +1071,7 @@ def render(scene, layer, output_directory, *, samples_per_axis=2,
         if regional:region_accumulator.add(beauty,line,sample_capture['mask'],sample_capture['metadata'])
         sample_records.append(dict(index=index, offset=list(offset), camera_shift_error_px=shift_error,
                                    camera=sample_camera))
+    del frozen_intersections
     passes, composition = accumulator.resolve(len(samples))
     if shot_look_ui.snapshot(scene) != look_before:raise ValueError('Shot Look author settings changed during rendering')
     look_pixels = look_receipt = None

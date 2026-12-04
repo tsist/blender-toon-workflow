@@ -109,7 +109,7 @@ def request(path,context,*,elements=None,memory_budget_bytes=None):
         request_data=dict(scene=scene.name,view_layer=layer.name,source_engine=scene.render.engine,
             extension=job['extension'],
             package_root=str(root),snapshot_sha256=_digest(work/'scene.blend'),
-            package_files={p.relative_to(root).as_posix():_digest(p) for p in root.rglob('*.py') if '__pycache__' not in p.parts})
+            package_files={p.relative_to(root).as_posix():_digest(p) for p in root.rglob('*') if '__pycache__' not in p.parts and p.is_file() and (p.suffix=='.py' or p.name in ('_candidate_runtime.json', 'toon_outline_core.dll'))})
         if element_config is not None:
             request_data.update(element_config=element_config,element_config_sha256=job['element_config_sha256'],
                                 memory_budget_bytes=admission['budget_bytes'])

@@ -9,12 +9,15 @@ import copy
 import math
 import numpy as np
 from .selector_bindings import key, need, face_membership
+from .material_arrays import distinct_names, unicode_column
 
 SCHEMA='toon.viewport-line-functions.v1'
 CATEGORIES=('outline','object','intersection','smooth','material','selected_edge','normal_angle','wireframe')
 BITS=(1,2,4,8,16,32,64,128)
 GATES=('disable_intersection','draw_hidden_lines','draw_hidden_lines_of_targets','mask_hidden_lines_of_targets')
 LISTS=('materials','draw_objects','draw_materials','mask_objects','mask_materials')
+_POLICY_ADDRESS_LIMIT=2**24
+_CAPTURE_CACHE_BYTES=32*1024*1024
 
 def default(identifier):
     return dict(id=identifier,**{k:False for k in GATES},**{k:[] for k in LISTS},
@@ -60,12 +63,15 @@ def visibility_active(document):
     ext=records(document)
     if ext is None:return False
     if any(row['enabled'] for row in ext['masks']):return True
-    return any(row['materials'] and (row['draw_hidden_lines']
+    return any(_visibility_container(row) for row in ext['containers'])
+
+
+def _visibility_container(row):
+    return row['materials'] and (row['draw_hidden_lines']
         or row['draw_hidden_lines_of_targets'] and bool(row['draw_objects'] or row['draw_materials'])
         or row['mask_hidden_lines_of_targets'] and bool(row['mask_objects'] or row['mask_materials']))
-        for row in ext['containers'])
 
-def visibility_effective(geometry,plan,enabled_groups=None):
+def visibility_effective(geometry,plan,enabled_groups=None,*,checkpoint=None,_material_cache=None):
     """Resolve author targets against this Line's selected captured sources.
 
     Use the producer's existing selection predicate and canonical capture,
@@ -73,25 +79,34 @@ def visibility_effective(geometry,plan,enabled_groups=None):
     enabled rule for a different object must not replace CPU classification.
     This does not change any geometry, source predicate or visibility math.
     """
-    if plan is None or not visibility_active(plan['raw']):return False
-    ext=records(plan['raw']);source_objects=set();source_materials=set();source_groups=set();occluder_materials=set()
+    ext=records(plan['raw']) if plan is not None else None
+    if ext is None:return False
+    containers=[row for row in ext['containers'] if _visibility_container(row)]
+    if not containers and not any(row['enabled'] for row in ext['masks']):return False
+    source_objects=set();source_materials=set();source_groups=set();occluder_materials=set()
     groups=[g for g in plan['groups'] if enabled_groups is None or g['id'] in enabled_groups]
     for mesh in geometry.meshes:
+        if checkpoint is not None:checkpoint()
         meta=getattr(mesh,'selector_meta',None)
         need(meta is not None,'Visibility rules require captured selector identities')
-        if len(mesh.triangles):occluder_materials.update(meta['materials'])
+        if len(mesh.triangles):
+            materials=meta['materials']
+            if containers or not unicode_column(materials):
+                occluder_materials.update(distinct_names(materials,_material_cache))
         if getattr(mesh,'holdout',False):continue
         for group in groups:
             if not (group.get('visible_enabled',True) or group.get('hidden_enabled',True)):continue
             whole,faces=face_membership(mesh.name,mesh.face_material_names,group,meta)
             if not whole and not np.any(faces):continue
             source_groups.add(group['id']);source_objects.update(meta['objects'])
-            source_materials.update(meta['materials'] if whole else meta['materials'][faces])
+            materials=meta['materials']
+            if containers or not unicode_column(materials):
+                source_materials.update(distinct_names(materials,_material_cache) if whole else materials[faces])
     if not source_groups:return False
     def target(row,prefix):
         return bool(source_objects.intersection(key(ref) for ref in row[prefix+'_objects'])
             or source_materials.intersection(key(ref) for ref in row[prefix+'_materials']))
-    for row in ext['containers']:
+    for row in containers:
         if not occluder_materials.intersection(key(ref) for ref in row['materials']):continue
         if row['draw_hidden_lines']:return True
         if row['draw_hidden_lines_of_targets'] and target(row,'draw'):return True
@@ -151,56 +166,180 @@ def intersection_eligible(data,meshes,disabled):
             elif disabled:result[ids]&=~np.isin(meta['materials'][get('triangle_polygons')[local]],disabled)
     return result
 
-def apply(geometry,plan,layers):
+class _TriangleIndex:
+    """Geometry-owned triangle tags provide compact row and mask lookups."""
+
+    def __init__(self,mesh_inputs):
+        # Retain references to the detached input arrays for this capture.
+        self.mesh_inputs=mesh_inputs
+        self.stride=max((mesh.face_offset+len(polygons)
+            for mesh,polygons,_,_ in mesh_inputs if len(polygons)),default=1)
+        self.tags=np.zeros(self.stride,np.int32)
+        self.rows=[((),None,False)]
+        for mesh,polygons,materials,_ in mesh_inputs:
+            if not len(polygons):continue
+            from .material_arrays import uniform
+            if uniform(materials):
+                self.tags[mesh.face_offset:mesh.face_offset+len(polygons)] = len(self.rows)
+                self.rows.append((tuple(mesh.selector_meta['objects']), str(materials[0]), bool(getattr(mesh,'holdout',False))))
+                continue
+            unique,inverse=np.unique(materials,return_inverse=True)
+            start=len(self.rows)
+            objects=tuple(mesh.selector_meta['objects'])
+            held=bool(getattr(mesh,'holdout',False))
+            self.rows.extend((objects,str(material),held) for material in unique)
+            self.tags[mesh.face_offset:mesh.face_offset+len(polygons)]=inverse[polygons]+start
+        self.tags.flags.writeable=False
+        self.mask_cache=None
+
+    def masks(self,groups):
+        if not groups:
+            self.mask_cache=None
+            return {},None
+        stamp=tuple((gid,_selector_stamp(group)) for gid,group in groups.items())
+        if self.mask_cache is not None and stamp==self.mask_cache[0]:
+            return self.mask_cache[1:]
+        bit_by_group={gid:np.uint32(1<<i) for i,gid in enumerate(groups)}
+        bits=np.zeros(self.stride,np.uint32)
+        for mesh,polygons,_,face_names in self.mesh_inputs:
+            selected=bits[mesh.face_offset:mesh.face_offset+len(polygons)]
+            selected[:]=0
+            for gid,group in groups.items():
+                whole,faces=face_membership(mesh.name,face_names,group,mesh.selector_meta)
+                bit=bit_by_group[gid]
+                if whole:selected|=bit
+                else:selected[faces[polygons]]|=bit
+        bits.flags.writeable=False
+        self.mask_cache=(stamp,bit_by_group,bits)
+        return bit_by_group,bits
+
+
+def _selector_stamp(group):
+    selection=group.get('selection')
+    if selection is not None:
+        return tuple(tuple(selection[kind]) for kind in ('objects','collections','materials'))
+    return tuple(group['object_ids']),tuple(group['material_names'])
+
+
+def _triangle_index(geometry):
+    inputs=[]
+    stamp=[]
+    for mesh in geometry.meshes:
+        meta=getattr(mesh,'selector_meta',None)
+        need(meta is not None,'Line functions require owning-thread identity capture')
+        polygons,materials=mesh.triangle_polygons,meta['materials']
+        names=getattr(mesh,'face_material_names',None)
+        inputs.append((mesh,polygons,materials,names))
+        stamp.append((id(mesh),id(polygons),id(materials),id(names),mesh.face_offset,mesh.name,
+            tuple(meta['objects']),tuple(meta['collections']),bool(getattr(mesh,'holdout',False))))
+    stamp=tuple(stamp)
+    cached=getattr(geometry,'_line_function_capture',None)
+    if cached is not None and stamp==cached[0]:
+        return cached[1]
+    index=_TriangleIndex(tuple(inputs))
+    # The capture's arrays are detached for its lifetime. A new evaluation or
+    # replaced identity array gets a new index. Keep at most one tag array and
+    # one authored mask array, and leave per-view GPU policy tables uncached.
+    if hasattr(geometry,'__dict__') and index.tags.nbytes*2<=_CAPTURE_CACHE_BYTES and len(index.rows)<=8192:
+        geometry._line_function_capture=(stamp,index)
+    elif cached is not None:
+        del geometry._line_function_capture
+    return index
+
+
+def _policy_table(index,rows,policies,mask_groups,checkpoint=None):
+    if not policies:return np.zeros((1,4),np.float32)
+    stride=index.stride
+    need(len(policies)*stride<_POLICY_ADDRESS_LIMIT,'Line function GPU policy address exceeds exact float32 range')
+    flags=np.zeros((len(policies)*stride,4),np.float32)
+    bit_by_group,bits=index.masks(mask_groups)
+    held=np.asarray([row[3] for row in rows],bool)
+    authored=[(i,row[2]) for i,row in enumerate(rows) if row[2]]
+    targets={row['id']:{field:{key(ref) for ref in row[field]} for field in LISTS[1:]}
+             for _,row in authored}
+    for (objects,materials,group),offset in policies.items():
+        if checkpoint is not None:checkpoint()
+        promoted=np.zeros(len(rows),bool)
+        masked=held.copy()
+        obj,mat=set(objects),set(materials)
+        for i,row in authored:
+            refs=targets[row['id']]
+            unconditional=row['draw_hidden_lines']
+            promoted[i]=unconditional or row['draw_hidden_lines_of_targets'] and bool(
+                obj&refs['draw_objects'] or mat&refs['draw_materials'])
+            masked[i]|=not unconditional and row['mask_hidden_lines_of_targets'] and bool(
+                obj&refs['mask_objects'] or mat&refs['mask_materials'])
+        table=flags[offset:offset+stride]
+        table[:,0]=promoted[index.tags]
+        tag_masked=masked[index.tags]
+        if bits is not None:
+            own_bit=bit_by_group.get(group,np.uint32(0))
+            tag_masked|=(bits&~own_bit)!=0
+        table[:,1]=tag_masked
+    return flags
+
+
+def _policy_representatives(layer, supports, index, first, end):
+    """Share a material decision only within equal ordered support/owner rows."""
+    if end-first < 32 or supports.dtype.kind not in 'iuf':
+        return range(first, end), None
+    supports = supports[first:end]
+    # The scalar contract also accepts unusual tag values. Keep its conversion
+    # and error semantics when a batch is outside the normal capture format.
+    if (not np.isfinite(supports).all() or np.any(supports < 0) or np.any(supports >= index.stride)
+            or supports.dtype.kind == 'f' and not (supports == np.trunc(supports)).all()):
+        return range(first, end), None
+    keys = np.empty((end-first, 4), np.int64)
+    ordered = np.sort(supports.astype(np.intp, copy=False), axis=1)
+    keys[:, :2] = index.tags[ordered]
+    for column, (name, default) in enumerate((('source_mesh_indices', -1), ('category_bits', 0)), 2):
+        if name in layer:
+            values = layer[name]
+            if (type(values) is not np.ndarray or values.ndim != 1 or len(values) < end
+                    or values.dtype.kind not in 'iu' or values.dtype.kind == 'u' and values.dtype.itemsize >= 8):
+                return range(first, end), None
+            keys[:, column] = values[first:end]
+        else:
+            keys[:, column] = default
+    packed = keys.view(np.dtype((np.void, keys.strides[0]))).ravel()
+    _, earliest, inverse = np.unique(packed, return_index=True, return_inverse=True)
+    if len(earliest) == end-first:
+        return range(first, end), None
+    # The first occurrence assigns the policy's public GPU table offset.
+    return np.sort(earliest) + first, earliest[inverse] + first
+
+
+def apply(geometry,plan,layers,*,checkpoint=None):
     ext=records(plan['raw']) if plan is not None else None
     from .holdout import active
     if ext is None and not active(geometry):return layers
     resolved=(plan['_line_function_visibility'] if plan is not None and '_line_function_visibility' in plan
-        else visibility_effective(geometry,plan))
+        else visibility_effective(geometry,plan,checkpoint=checkpoint))
     query_visibility=bool(active(geometry) or resolved)
     if ext is None:ext=dict(containers=[],masks=[])
     bound={key(ref):r for r in ext['containers'] for ref in r['materials']}
-    masks={r['group'] for r in ext['masks'] if r['enabled']}
     groups={g['id']:g for g in plan.get('_all_groups',plan['groups'])} if plan is not None else {}
-    masks.intersection_update(groups)
+    masks={gid:groups[gid] for gid in sorted(r['group'] for r in ext['masks'] if r['enabled'])
+           if gid in groups}
     # IDs follow the visibility triangle tags, including instance-specific offsets.
-    triangles={}
-    for mesh in geometry.meshes:
-        meta=getattr(mesh,'selector_meta',None)
-        need(meta is not None,'Line functions require owning-thread identity capture')
-        group_faces={}
-        for gid in masks:
-            whole,faces=face_membership(mesh.name,mesh.face_material_names,groups[gid],meta)
-            group_faces[gid]=np.ones(len(mesh.face_material_names),bool) if whole else faces
-        for ti,polygon in enumerate(mesh.triangle_polygons):
-            material=str(meta['materials'][polygon])
-            triangles[ti+mesh.face_offset]=(tuple(meta['objects']),material,bound.get(material),
-                frozenset(gid for gid,faces in group_faces.items() if faces[polygon]),getattr(mesh,'holdout',False))
-    stride=max(triangles,default=0)+1
-    def targets(row,prefix,objects,materials):
-        return bool(set(objects).intersection(key(r) for r in row[prefix+'_objects']) or set(materials).intersection(key(r) for r in row[prefix+'_materials']))
-    policies={};table=[]
+    index=_triangle_index(geometry)
+    rows=[(objects,material,bound.get(material),held) for objects,material,held in index.rows]
+    policies={}
     for layer in layers:
+        if checkpoint is not None:checkpoint()
         count=len(layer['world']);rgb=np.tile(np.asarray(layer['color'],np.float32),(count,1))
         ids=np.full(count,-1,np.float32);disabled=np.zeros(count,bool)
-        for i,support in enumerate(layer['supports']):
-            source=[triangles[int(t)] for t in sorted(set(support)) if int(t) in triangles]
+        def decide(i,support):
+            tags=(int(t) for t in sorted(set(support)))
+            source=[rows[index.tags[tag]] for tag in tags if 0<=tag<index.stride and index.tags[tag]]
             source_objects={o for s in source for o in s[0]}
             mesh_index=int(layer['source_mesh_indices'][i]) if 'source_mesh_indices' in layer else -1
             if 0<=mesh_index<len(geometry.meshes):source_objects.update(geometry.meshes[mesh_index].selector_meta['objects'])
             objects=tuple(sorted(source_objects));materials=tuple(sorted({s[1] for s in source}))
             policy=(objects,materials,layer.get('group_id'))
-            if query_visibility and policy not in policies:
-                # flags: x=ignore occluder, y=mask hidden. Mask wins conflicts.
-                flags=np.zeros((stride,4),np.float32)
-                for tag,(obs,mat,row,mask_groups,held) in triangles.items():
-                    promoted=bool(row and (row['draw_hidden_lines'] or row['draw_hidden_lines_of_targets'] and targets(row,'draw',objects,materials)))
-                    masked=bool(mask_groups-{policy[2]} or row and not row['draw_hidden_lines'] and row['mask_hidden_lines_of_targets'] and targets(row,'mask',objects,materials))
-                    flags[tag,:2]=(promoted,masked or held)
-                policies[policy]=len(table)*stride;table.append(flags)
-            if query_visibility:ids[i]=policies[policy]
+            if query_visibility:ids[i]=policies.setdefault(policy,len(policies)*index.stride)
             bits=int(layer['category_bits'][i]) if 'category_bits' in layer else 0
-            disabled[i]=bool(any(s[4] for s in source) or 0<=mesh_index<len(geometry.meshes) and getattr(geometry.meshes[mesh_index],'holdout',False) or bits&4 and any(s[2] and s[2]['disable_intersection'] for s in source))
+            disabled[i]=bool(any(s[3] for s in source) or 0<=mesh_index<len(geometry.meshes) and getattr(geometry.meshes[mesh_index],'holdout',False) or bits&4 and any(s[2] and s[2]['disable_intersection'] for s in source))
             chosen=False
             for s in source:
                 if not s[2]:continue
@@ -209,11 +348,29 @@ def apply(geometry,plan,layers):
                     if bits&bit and override['on']:
                         rgb[i]=rgb[i]*(1-override['amount'])+np.asarray(override['color'])*override['amount'];chosen=True;break
                 if chosen:break
+        supports = layer['supports']
+        if (type(layer) is dict and type(supports) is np.ndarray and supports.ndim == 2
+                and supports.shape[1] == 2 and len(supports) <= count and rgb.shape == (count,3)):
+            # Keep each existing cancellation point before reading its rows.
+            batch_size = 256 if checkpoint is not None else 2048
+            for first in range(0, len(supports), batch_size):
+                if checkpoint is not None:checkpoint()
+                end = min(len(supports), first + batch_size)
+                representatives, remap = _policy_representatives(layer, supports, index, first, end)
+                for i in representatives:
+                    decide(i, supports[i])
+                if remap is not None:
+                    rgb[first:end] = rgb[remap]
+                    ids[first:end] = ids[remap]
+                    disabled[first:end] = disabled[remap]
+        else:
+            for i,support in enumerate(supports):
+                if checkpoint is not None and i % 256 == 0:checkpoint()
+                decide(i,support)
         # Zero Alpha preserves all source/phase identity and array alignment.
         layer['alphas']=layer['alphas'].copy();layer['alphas'][disabled]=0
         layer['widths']=layer['widths'].copy();layer['widths'][disabled]=0
         layer['rgb_endpoints']=np.repeat(rgb[:,None,:],2,axis=1);layer['line_function_policy']=ids
-    packed=np.concatenate(table) if table else np.zeros((1,4),np.float32)
-    need(len(packed)<2**24,'Line function GPU policy address exceeds exact float32 range')
+    packed=_policy_table(index,rows,policies,masks,checkpoint)
     for layer in layers:layer['line_function_table']=packed
     return layers

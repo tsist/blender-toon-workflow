@@ -7,9 +7,9 @@ bl_info = {
 }
 
 def register():
-    from .addon import register as action
-    action()
+    from . import _candidate_runtime, addon
+    _candidate_runtime.register(addon)
 
 def unregister():
-    from .addon import unregister as action
-    action()
+    from . import _candidate_runtime, addon
+    _candidate_runtime.unregister(addon)

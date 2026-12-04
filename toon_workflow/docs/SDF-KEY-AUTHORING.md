@@ -6,30 +6,6 @@
 
 计划schema为`toon-face-sdf-key-author.v1`，严格字段如下：
 
-```json
-{
-  "schema": "toon-face-sdf-key-author.v1",
-  "binding": {
-    "target": "实际对象名",
-    "mesh": "实际Mesh名",
-    "uv": "用sdf_witness.snapshot(mesh, uv_name)返回的完整对象替换此字符串",
-    "mirror": true,
-    "coordinates": "SDF_TEXTURE_UV_TOP_LEFT"
-  },
-  "size": [1024, 1024],
-  "shadow": "WHITE",
-  "keys": [
-    {"phase": 0, "constant": "LIT"},
-    {
-      "phase": 0.25,
-      "image": {"file": "D:/author/key45.png", "expected_sha256": "实际文件的小写SHA256"},
-      "channel": "R", "threshold": 0.5
-    },
-    {"phase": 1, "constant": "SHADOW"}
-  ]
-}
-```
-
 这是字段说明，需填入真实UV对象与SHA才是有效计划。每张PNG须已经在实际消费UV平面配准，大小与size完全一致；不做自动展开、缩放、裁切、UV转移或左右图猜测。二维数组行从图像顶部向下；Blender UV原点在下方，输入/输出读回明确翻行。mirror记录生成图的使用意图，绑定时仍由实际SDF读者显式选择。
 
 黑=亮，白=影；选定R/G/B的Non-Color标量`>=threshold`解释为影区。phase为当前头部水平光角`abs(yaw)/pi`，不是含仰角的离轴角、余弦或外部sentinel格式。2–16个key，首phase=0全亮、末phase=1全影，严格递增；单边1..2048，K×H×W不超过32M。早期影区须包含在后期影区内，冲突明确报出key/像素，不自动union修图。

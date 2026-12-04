@@ -2,7 +2,8 @@
 """Audit candidate: one pure-data CPU worker, coalesced by live preview owner.
 
 Only the owning main thread calls this manager. Worker operations must accept
-(payload, checkpoint), must own their payload, and must never read bpy/RNA/GPU.
+(payload, checkpoint) and must never read bpy, RNA or the Blender GPU context.
+Detached native backends may own and release their own independent context.
 There is at most one submitted work item; pending revisions replace by owner.
 """
 from collections import OrderedDict

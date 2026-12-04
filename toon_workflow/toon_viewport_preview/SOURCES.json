@@ -1239,7 +1239,6 @@
     "version": "0.2.26",
     "type": "Blender add-on",
     "formal_source": "tools/toon_viewport_preview",
-    "archive": "work/audit/<batch>/",
     "archive_sha256": "3731fa5282c5afd02c5cd21b72970e3ce1ba7d699eefe8879c545685a3a09fb3",
     "file_count": 115,
     "python_count": 109,
@@ -1264,9 +1263,6 @@
     "final_integrity_sha256": "f96ba17d85013367cae600b6fab69433edd507cad8f7381cd087ebb37cc9e713",
     "stage5_result_sha256": "03769eeaa5decb09c9d4a83d692a60534f5dc3fcf216daaf27f0a1dc43b3a3ff",
     "phase5_evidence": {
-      "package_json": "work/audit/<batch>/",
-      "final_integrity": "work/audit/<batch>/",
-      "stage5_result": "work/audit/<batch>/",
       "stage5_state": "ENGINEERING_STAGE_COMPLETE",
       "stage5_ok": true,
       "final_integrity_checked": "2026-11-05T06:27:57.518575+00:00",
@@ -1959,6 +1955,18 @@
       }
     ]
   },
+  "candidate_compact_source_records": {
+    "baseline_bundle_sha256": "709f0e10a036b4f2a0e24fbf2aed2b76350b1594c147aba3b95e631a70a9e00d",
+    "license": "GPL-3.0-or-later",
+    "scope": "Original project source metadata and immutable geometry column storage for the Object adapter.",
+    "sha256": {
+      "object_adapter.py": "6aaa450ac3286b4ee91cc50835a97d43676c370cefcb5cc7a4f3d4037d2ec52e",
+      "_object_core/source_records.py": "56b7103f41b7a357b85ee564e9a4d392d90bc90673c1b89ae4f38a6a5cfa9f21",
+      "_object_core/geometry.py": "4df4473dfe41de42b00cb9b8dc737f728b50e7500c306e7fe4db41af3ce19e2e",
+      "_object_core/occlusion.py": "92f783532d5292ea3b7ba49c87ca693aa63ae64cf122cef0f93b78580f7c99f7",
+      "_object_core/native_grid.py": "cbb537935e983b45e0c4c093484eb04b6828f221443f5947dc60923054a58df0"
+    }
+  },
   "final_distribution_delta": {
     "baseline_version": "0.2.26",
     "version": "0.2.27",
@@ -1980,5 +1988,93 @@
     "original_source_copies_13_unchanged": true,
     "unknown_copyright_and_history_retained": true,
     "statement": "GPL-3.0-or-later is the existing project declaration. No new named copyright holder, upstream commit or commercial permission is invented."
+  },
+  "candidate_compact_projected_index": {
+    "baseline_bundle_sha256": "e6f12dd9ca828bea442c02e26d194bcbba521bd158bd68774e3c4ab94a5e9b4f",
+    "license": "GPL-3.0-or-later",
+    "scope": "Original project indexed perspective projection and bounded ordered-grid construction.",
+    "build": "MSVC x64 /std:c++17 /O2 /fp:strict /MT, compact_projected_abi 1",
+    "sha256": {
+      "object_adapter.py": "8c4d2031488ffc61e41b65d96bfac3609b15933ce99231e3b8b3802679fd7bc3",
+      "_object_core/analytic_visibility.py": "554539b82c73f5cae329100b2be17143dfb06de7e30e9f875f65fb655d4061ad",
+      "_object_core/compact_projected.py": "da6a3ab52a264207b70a491576777d511486323751879ad4aa4586f84e6009ba",
+      "_object_core/compact_projected.cpp": "c97233899d3456c9d51fc8a2768abfd44eb52b61cea60979788b7a2124f49a58",
+      "_object_core/compact_projected.dll": "7850acf4bc4f429adaf430b9f464050c1e64bf256c4fabeee394aa5a7d306f15"
+    }
+  },
+  "candidate_sequence_refit": {
+    "license": "GPL-3.0-or-later",
+    "scope": "Original deformation refit for a bounded RENDER sequence. Every triangle and box uses current RENDER geometry. The cost threshold is a local heuristic.",
+    "sha256": {
+      "visibility.py": "8287b141c78ed284ae2fc386b8daab3e71f55e1b5e417f3531a41bfb8d9249b1",
+      "visibility_refit.py": "c3d86df9b613cf5a549be350a10b2f8d26acf35eef4ce1eedb853fb6cdb735d2",
+      "geometry.py": "49965d2272c7b8dfd1d1b6f878ec894313fae91e2d81785266e2a6e6516bc08f",
+      "_mesh_topology.py": "fb9e2f71a5d84ce77d0dfd305076585b9cd83f2a51ddce76eb00fa480d0338e4",
+      "render_geometry.py": "032d70241c7c9084e5b3de5fbe820bfd249c7d930201854c9f928e440b25f025",
+      "drawing.py": "c803db1d0ca964409ac8ab1ee911e0631f780125e3cc021f0b936b9c97df0e6f"
+    }
+  },
+  "candidate_source_columns_and_local_ordinals": {
+    "baseline_bundle_sha256": "a17b45bdb2a509a2b78ff221c36c57ab9832ebbcdba9b772734dbd364f0e6fea",
+    "license": "GPL-3.0-or-later",
+    "scope": "Original indexed support reduction, projected column reuse, grouped material palette encoding and source ordinals for unnamed chain policies. Named seam identity is preserved.",
+    "sha256": {
+      "device_boundary.py": "5b9abcdcaa4967b8e2f34976dd733851f2ad44b322de6862f233283beee68ced",
+      "array_phase.py": "19523903d7d649861223e7a73f7e8f90d6d73da5140a92f44dddf73a893121c6",
+      "_mesh_topology.py": "0641c3e68f3326c792d456a1e13d993b80a35fc195ab32c9f9d2d01e5a9acf92",
+      "object_adapter.py": "21a283a5f6ec54ad609b830184e0af89321a2aa69f264fe09021192b4bc896a9",
+      "_object_core/analytic_visibility.py": "554539b82c73f5cae329100b2be17143dfb06de7e30e9f875f65fb655d4061ad",
+      "_object_core/compact_projected.cpp": "2303f80fe27a14f0055fd34bb63f625acd49d33c76b51fb4e487342547f938b3",
+      "_object_core/compact_projected.dll": "d251649d32b04c1e8c58804a998d7aa7e0d32d71ec82e5125235ac68e703e674",
+      "_object_core/compact_projected.py": "da6a3ab52a264207b70a491576777d511486323751879ad4aa4586f84e6009ba",
+      "_object_core/geometry.py": "2f0f1898aa7314867dc131c914942c7540daaaf8cb763a50cda0000d733ee0c9",
+      "_object_core/native_grid.py": "f97aff26df249ec7e7bab47dc31a9bae62612519186c968fb95032799129fcfa",
+      "_object_core/source_support.py": "669115eb2dd2b400ddff484d5b30d801f22dfb7f3b671d73019b12ef4d7d7316",
+      "chain_compute.py": "216688c13c629e9cb0e428cf98b6300219748ff58dd33619dc84caa278a045f2"
+    }
+  },
+  "candidate_fixed_view_replay": {
+    "license": "GPL-3.0-or-later",
+    "scope": "Opt-in native material/rendered view capture and fixed-view playback. Registration, cancellation, teardown and revisit validated in Blender.",
+    "sha256": {
+      "addon.py": "a426f4a5a02600cf0b89484edfedaff52db60db8c8ad82fbbe141ba56823a698",
+      "playback_ui.py": "1253a8221e4a295901b791cf11bdbc007b398870521193cfe4576cf8bacc50ec",
+      "fixed_camera_playback.py": "2b9387233a7374080eacd39728c68d0647ad70494848694e1c209d224c810a69"
+    }
+  },
+  "candidate_median_and_fixed_view": {
+    "license": "GPL-3.0-or-later",
+    "baseline_bundle_sha256": "490d4bd97f0fa09c8b5d87a2e2161bc768ce3ca85b71d718cb042ebac5a2eae2",
+    "scope": "Window ownership and native shading choices, shader compilation and GPU memory observations. Optional asynchronous build of the original median visibility tree from current evaluated geometry.",
+    "paths_relative_to": "toon_workflow",
+    "sha256": {
+      "toon_viewport_preview/median_visibility.py": "d67521955fc672d4958e6f4d959d9aa280bd128ebf37a75949a86c0dd5d51cee",
+      "toon_viewport_preview/fixed_camera_playback.py": "a35a4a990e70328faa302732089faf9825b3087c843b89023d45a12fbd7747c7",
+      "toon_viewport_preview/drawing.py": "f0f2cb222602f7944080475cb67d30486947697b4b7f82fff6ad81860b7dec84",
+      "toon_workflow_addon/joint_line_adapter.py": "f6c05898a8e2ac1daaae342353b90bf8be6c052115e266ae16f16ec60c1be4bc"
+    }
+  },
+  "candidate_native_routed": {
+    "license": "GPL-3.0-or-later",
+    "source_index": "_native_routed/SOURCES.json",
+    "sha256": {
+      "strokes.py": "ef91648b6068b2b3c83eaf52a68f41be539b9c874cdd9ed776f3fe17363b15f4",
+      "source_routes.py": "c145b27dab39554edc92640061e8c48566cbe8876a10cad20ba9099feeebf919",
+      "object_fragments.py": "8f8c4e9ad6ef41701ee6c800f99503fcc9e2c6f5f27e91e19a5d7dda67ba9d2f",
+      "intersection_strokes.py": "09af1891fa93c4480c25df35efd9a1793c5f37e4c987e19956426bac2fcb7832",
+      "native_routed.py": "644f2b64d068b37f6cef8a7dbc56eba95e638a2e40fc7de64a0dd80e22483c81",
+      "_native_routed/routed.cpp": "ca0a2a7d303537e5a75c303b97825e7f9dded609cb323749730f80faf44335cd",
+      "_native_routed/routed_win_amd64.dll": "69bda68457fe44021ea05d0a4d48a522fe5ba1c19e8889a98eb95cf196586672",
+      "_native_routed/LICENSE": "0b383d5a63da644f628d99c33976ea6487ed89aaa59f0b3257992deac1171e6b",
+      "_native_routed/SOURCES.json": "b9ca74fc2b399b6173dc87c392c6f5a2ac6e7b6c13e2792e826a3f313c25c414"
+    }
+  },
+  "candidate_window_capture_57": {
+    "license": "GPL-3.0-or-later",
+    "baseline_bundle_sha256": "ac52a37649ba94891e8ac18a8bf03bcd5b967a35c92cf9aac91a72a47829053b",
+    "scope": "Capture composited owner-window frames with draw and pose guards, encode 5.3 display overlay color, protect window ownership and restore evaluated frame on a cache miss.",
+    "sha256": {
+      "fixed_camera_playback.py": "e7477fb52780e5bffcd13673b6a7f4243394d0a7b102cfc86f89cb478623c041"
+    }
   }
 }

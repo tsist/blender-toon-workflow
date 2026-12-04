@@ -7,6 +7,18 @@ No triangle-geometry or adjacency filter is used in candidate enumeration.
 """
 import numpy as np
 
+
+def _closed_overlap(bounds, left, right):
+    """Keep the six closed comparisons without allocating indexed [N,3] arrays."""
+    keep = bounds[left, 0] <= bounds[right, 3]
+    keep &= bounds[right, 0] <= bounds[left, 3]
+    keep &= bounds[left, 1] <= bounds[right, 4]
+    keep &= bounds[right, 1] <= bounds[left, 4]
+    keep &= bounds[left, 2] <= bounds[right, 5]
+    keep &= bounds[right, 2] <= bounds[left, 5]
+    return keep
+
+
 def candidate_pages(bounds,stats,page_size=65536):
     bounds=np.asarray(bounds,np.float64)
     if bounds.ndim!=2 or bounds.shape[1]!=6 or not np.isfinite(bounds).all() or np.any(bounds[:,:3]>bounds[:,3:]):
@@ -58,7 +70,7 @@ def candidate_pages(bounds,stats,page_size=65536):
         pairs=todo.pop();u,v=pairs.T
         stats['node_pair_visits']+=len(pairs)
         if stats['node_pair_visits']>100000000:raise ValueError('Viewport node-pair limit')
-        overlap=np.all((boxes[u,:3]<=boxes[v,3:])&(boxes[v,:3]<=boxes[u,3:]),axis=1)
+        overlap=_closed_overlap(boxes,u,v)
         u,v=u[overlap],v[overlap]
         if not len(u):continue
         ul=children[u,0]<0;vl=children[v,0]<0
@@ -84,7 +96,7 @@ def candidate_pages(bounds,stats,page_size=65536):
         aa=perm[np.minimum(ai,n-1)];bb=perm[np.minimum(bi,n-1)]
         aa,bb=aa[valid],bb[valid];stats['leaf_pair_tests']+=len(aa)
         if stats['leaf_pair_tests']>100000000:raise ValueError('Viewport leaf-pair limit')
-        valid=np.all((bounds[aa,:3]<=bounds[bb,3:])&(bounds[bb,:3]<=bounds[aa,3:]),axis=1)
+        valid=_closed_overlap(bounds,aa,bb)
         aa,bb=aa[valid],bb[valid]
         page=np.column_stack((np.minimum(aa,bb),np.maximum(aa,bb)))
         stats['candidate_pairs']+=len(page)

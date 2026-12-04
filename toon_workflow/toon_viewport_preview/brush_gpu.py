@@ -5,7 +5,22 @@ vec4 brushRecord(int index){
     int width=textureSize(brushEffectRecords,0).x;
     return texelFetch(brushEffectRecords,ivec2(index%width,index/width),0);
 }
+#ifdef TOON_COMPACT_BRUSH
+vec4 brushPrimitive(int row){
+    int primitive = int(brushEffectId);
+    if(brushCompact==0)return brushRecord(32+primitive*21+row);
+    if(row==0)return brushRecord(4);
+    if(row==1)return brushRecord(5);
+    if(row==2)return brushRecord(32+primitive*3);
+    if(row==18)return brushRecord(33+primitive*3);
+    if(row==20)return brushRecord(34+primitive*3);
+    if(row>=8 && row<18)return vec4(1.0);
+    if(row==19)return vec4(1.0,1.0,1.0,0.0);
+    return vec4(0.0);
+}
+#else
 vec4 brushPrimitive(int row){return brushRecord(32+int(brushEffectId)*21+row);}
+#endif
 '''
 FRAGMENT=COMMON+'''
 int brushWrapped(int p,int extentSize,int mode){

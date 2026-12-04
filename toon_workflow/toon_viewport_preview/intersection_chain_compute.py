@@ -7,62 +7,19 @@ copy intersection_strokes' existing priority/front/least-facing algorithm.
 import numpy as np
 from .intersection_phase_adapter import adapt_intersection_phase
 from .ix_sources import channel_rows
+from .intersection_ownership import support_context
 
 _SOURCE_ARRAYS = ("world", "edges", "pair", "references", "supports")
 
 
-def intersection_owners(data, meshes, compiled, view, perspective, checkpoint,channel=None):
-    """Existing consumer owner order, support policy and self filter, unchanged."""
-    checkpoint()
-    n = len(data["world"])
-    inv = np.linalg.inv(np.asarray(view, np.float64))
-    tris = data["triangles"][data["pair"]]
-    normals = np.cross(tris[:, :, 1] - tris[:, :, 0], tris[:, :, 2] - tris[:, :, 0])
-    norms = np.linalg.norm(normals, axis=2)
-    normals = np.divide(normals, norms[:, :, None], out=np.zeros_like(normals),
-                        where=norms[:, :, None] > 0)
-    toward = inv[:3, 3] - tris.mean(axis=2) if perspective else np.broadcast_to(inv[:3, 2], normals.shape)
-    if perspective:
-        toward /= np.linalg.norm(toward, axis=2)[:, :, None]
-    facing = np.einsum("nsi,nsi->ns", normals, toward)
-    owner = np.full(n, -1, np.int32)
-    side = np.zeros(n, np.int8)
-    refs = data["references"]
-    from .line_functions import intersection_eligible
-    eligible = intersection_eligible(data,meshes,compiled.get('disabled_materials',[]))
-    if channel is None and not compiled["self_intersection"]:
-        eligible &= refs[:, 0, 0] != refs[:, 1, 0]
-    for gi, group in enumerate(compiled["groups"]):
-        checkpoint()
-        matches = np.zeros((n, 2), bool)
-        for mi, mesh in enumerate(meshes):
-            checkpoint()
-            for support_side in (0, 1):
-                ids = np.flatnonzero(refs[:, support_side, 0] == mi)
-                local = refs[ids, support_side, 1]
-                from .selector_bindings import face_membership
-                whole,faces=face_membership(mesh['name'],mesh['face_material_names'],group,mesh.get('selector_meta'))
-                match=faces[mesh['triangle_polygons'][local]]
-                if whole:
-                    match[:] = True
-                matches[ids, support_side] = match
-        group_eligible=eligible
-        if channel is not None and not group.get('self_channels',{}).get(channel,compiled['self_intersection']):
-            group_eligible=eligible&(refs[:,0,0]!=refs[:,1,0])
-        keep = (owner < 0) & group_eligible & matches.any(axis=1)
-        if compiled["policy"] == "priority_front_side.v1":
-            prefer1 = ~matches[:, 0] | (matches[:, 1] & (facing[:, 1] > 0) & ~(facing[:, 0] > 0))
-        elif compiled["policy"] == "priority_least_absolute_facing.v1":
-            prefer1 = ~matches[:, 0] | (matches[:, 1] & (abs(facing[:, 1]) < abs(facing[:, 0])))
-        else:
-            raise ValueError("Unknown intersection support policy")
-        owner[keep] = gi
-        side[keep & prefer1] = 1
-    checkpoint()
-    return owner, side
+def intersection_owners(data, meshes, compiled, view, perspective, checkpoint,
+                        channel=None, *, _pose=None):
+    """Return one channel of checked, priority-ordered support assignments."""
+    context = support_context(_pose, data, meshes, view, perspective, checkpoint)
+    return context.owners(compiled, (channel,), checkpoint)[channel]
 
 
-def compute_intersection_phases(payload, checkpoint):
+def compute_intersection_phases(payload, checkpoint, *, _pose=None):
     """Return original-instance phase/active with an independent explicit IX gap."""
     include_arc=payload.get('include_dash_metric',False)
     if type(include_arc) is not bool:raise ValueError('include_dash_metric must be a boolean')
@@ -84,10 +41,12 @@ def compute_intersection_phases(payload, checkpoint):
         return dict(empty, status=dict(state="pending", reason="intersection capture unavailable; not computed"))
     frame = payload["frame"]
     meshes = payload["meshes"]
-    owner, side = intersection_owners(data, meshes, compiled, frame["view"],
-                                      frame["perspective"], checkpoint)
-    channel_owners={ch:intersection_owners(data,meshes,compiled,frame['view'],frame['perspective'],checkpoint,ch)
-                    for ch in ('VISIBLE','HIDDEN')} if compiled.get('channel_ownership') else None
+    context = support_context(_pose, data, meshes, frame['view'], frame['perspective'], checkpoint)
+    if compiled.get('channel_ownership'):
+        channel_owners = context.owners(compiled, ('VISIBLE', 'HIDDEN'), checkpoint)
+    else:
+        channel_owners = None
+        owner, side = context.owners(compiled, (None,), checkpoint)[None]
     runtime_groups = {row["id"]: row for row in payload["settings"]["groups"]}
     counts = [len(mesh["triangles"]) for mesh in meshes]
     lookup = {}
@@ -102,11 +61,13 @@ def compute_intersection_phases(payload, checkpoint):
         # the consumer: a disabled high-priority owner never falls to a lower one.
         if runtime is not None and not runtime["enabled"]:
             continue
-        ids = np.flatnonzero(owner == gi)
+        if channel_owners is None:
+            ids, selected_sides = context.source_rows(owner, side, gi)
         for channel, channel_enabled, actual, unused_brush in channel_rows(group):
             checkpoint()
             if channel_owners is not None:
-                owner,side=channel_owners[channel];ids=np.flatnonzero(owner==gi)
+                owner, side = channel_owners[channel]
+                ids, selected_sides = context.source_rows(owner, side, gi)
             control = controls.get(actual)
             if control is None or not control['intersection_enabled']:
                 continue
@@ -121,7 +82,8 @@ def compute_intersection_phases(payload, checkpoint):
                                     channel=channel, instances=0, max_gap_px=radius,
                                     status="no owned sources"))
                 continue
-            selected = {name: data[name][ids].copy() for name in _SOURCE_ARRAYS}
+            selected = {name: data[name][ids] for name in _SOURCE_ARRAYS}
+            selected['_contact_source_indices'] = ids
             policy = dict(control["policy"])
             policy["min_length_px"] *= payload["pixel_scale"]
             result = adapt_intersection_phase(
@@ -129,7 +91,8 @@ def compute_intersection_phases(payload, checkpoint):
                 full_mvp=frame["mvp"], width=frame["width"], height=frame["height"],
                 mesh_count=len(meshes), mesh_triangle_counts=counts,
                 endpoint_count=snapshot.get("endpoint_count"), policy=policy,
-                max_gap_px=radius, checkpoint=checkpoint,include_arc=include_arc)
+                max_gap_px=radius, checkpoint=checkpoint, include_arc=include_arc,
+                _phase_only=True, _compact_policy=True)
             for ordinal, index in enumerate(ids):
                 if ordinal % 256 == 0:
                     checkpoint()
@@ -140,8 +103,8 @@ def compute_intersection_phases(payload, checkpoint):
                                bool(result["active"][ordinal]))
                 if include_arc:arc_lookup[key]=tuple(float(value) for value in result['arc_px'][ordinal])
             reports.append(dict(group_id=group["id"], actual_brush=actual, channel=channel,
-                                instances=len(ids), canonical_sources=len(result["canonical_map"]),
-                                support_side1_count=int(np.count_nonzero(side[ids])),
+                                instances=len(ids), canonical_sources=result["evidence"]["canonical_source_count"],
+                                support_side1_count=int(np.count_nonzero(selected_sides)),
                                 counts=result["policy_plan"]["evidence"]["counts"],
                                 evidence=result["evidence"], qualification=result["qualification"],
                                 boundary_gap_setting_not_applied=True))

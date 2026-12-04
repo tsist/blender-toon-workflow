@@ -12,6 +12,7 @@ import uuid
 import numpy as np
 
 from .exr_header import inspect_exr
+from .render_elements import EXR_TILE_ROWS
 
 
 def save_multilayer_new(path, passes, *, pixel_aspect=(1, 1)):
@@ -124,12 +125,14 @@ def save_multilayer_new(path, passes, *, pixel_aspect=(1, 1)):
                     for pass_name in resolved:
                         if pass_name != 'Combined':
                             self.add_pass(pass_name, 4, 'RGBA', layer=layer.name)
-                    tile = self.begin_result(0, 0, width, height, layer=layer.name)
-                    actual = tile.layers[0].passes
-                    for pass_name, pixels in resolved.items():
-                        actual[pass_name].rect = pixels.reshape(width*height, 4)
-                    self.end_result(tile)
-                    tile = None
+                    for bottom in range(0, height, EXR_TILE_ROWS):
+                        rows = min(EXR_TILE_ROWS, height - bottom)
+                        tile = self.begin_result(0, bottom, width, rows, layer=layer.name)
+                        actual = tile.layers[0].passes
+                        for pass_name, pixels in resolved.items():
+                            actual[pass_name].rect = pixels[bottom:bottom + rows].reshape(width * rows, 4)
+                        self.end_result(tile)
+                        tile = None
                     outcome['complete'] = True
                 except Exception as error:
                     outcome['error'] = error

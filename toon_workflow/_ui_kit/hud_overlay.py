@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import sys
 import types
@@ -13,11 +14,16 @@ from .theme_tokens import get_theme
 _RUNTIME_MOD_NAME = "__blender_ai_ui_kit_shared_runtime_v1__"
 _HUD_ATTR = "hud_state"
 
+_FONT_NAMES = (
+    'msyhbd.ttc',
+    'msyh.ttc',
+    'simhei.ttf',
+    'seguiemj.ttf',
+)
+_WINDOWS_DIR = os.environ.get("WINDIR") or os.environ.get("SystemRoot")
 _FONT_CANDIDATES = (
-    r"C:\Windows\Fonts\msyhbd.ttc",
-    r"C:\Windows\Fonts\msyh.ttc",
-    r"C:\Windows\Fonts\simhei.ttf",
-    r"C:\Windows\Fonts\seguiemj.ttf",
+    tuple(str(Path(_WINDOWS_DIR) / "Fonts" / name) for name in _FONT_NAMES)
+    if _WINDOWS_DIR else ()
 )
 
 

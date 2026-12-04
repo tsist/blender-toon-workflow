@@ -16,6 +16,4 @@
 
 制作时同时核对名义宽度、Alpha 等效宽度和实际可读性。用同一共享 Mesh、同一输出分辨率、不同深度与亚像素相位比较横截面，再回完整材质的生产机位及白底 Line。分辨率变化、原图/曲线调制与距离变化分开验收；不同空间位置的同一笔刷保持相同像素单位，并不抹掉作者刻意设置的粗细差异。
 
-爱音11证据位于 `work/audit/<batch>//`。原4角色 Line 为 RELATIVE，38个角色笔刷的距离 Size/Alpha Reduction 均关闭。原 18 颜色层、8 Mesh 的原 UV 和锐边由独立保护核验。旧 extent 内收覆盖加 sigma1 令亚像素线过淡；普通圆帽又将裁切塌缩区间画成小点，不能通过再糊或删短线处理。
-
 依据（2026-11-12核读）：[PSOFT Line设置](https://docs.psoft.co.jp/plb400w/en/4.1.3/reference/Line_LineSet.html)、[GPU Gems 2 第22章](https://developer.nvidia.com/gpugems/gpugems2/part-iii-high-quality-rendering/chapter-22-fast-prefiltered-lines)。有限范围运行证据与完整艺术结论分别见本批交付记录，不由配置存在代签通过。

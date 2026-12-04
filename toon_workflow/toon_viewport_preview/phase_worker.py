@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Pure-data boundary phase operation for LatestPhaseJobs; no bpy/RNA/GPU."""
 import numpy as np
-from .phase_adapter import plan_sources
+from .phase_adapter import _boundary_phase_spans
 MAX_SOURCES = 100_000
 
 def compute_boundary_phases(payload, checkpoint, *, include_arc=False):
@@ -31,12 +31,14 @@ def compute_boundary_phases(payload, checkpoint, *, include_arc=False):
         if type(rule) is not dict or set(rule) not in ({'policy','max_gap_px'},{'policy','max_gap_px','seam_anchor'}):
             raise ValueError('domain rule requires explicit policy and independent gap')
         rows=[sources[i] for i in indices]
-        result=plan_sources(rows,policy=rule['policy'],max_gap_px=rule['max_gap_px'],checkpoint=checkpoint,include_arc=include_arc,seam_anchor=rule.get('seam_anchor'))
-        phase[indices]=result['parameters'];active[indices]=result['active']
-        if include_arc:arc[indices]=result['arc_px']
-        reports.append(dict(domain=domain,linker=result['linker']['evidence'],
-            counts=result['policy_plan']['evidence']['counts'],
-            policy=result['policy_plan']['evidence']['policy']))
+        spans, retained, distances, report = _boundary_phase_spans(
+            rows, policy=rule['policy'], max_gap_px=rule['max_gap_px'], checkpoint=checkpoint,
+            include_arc=include_arc, seam_anchor=rule.get('seam_anchor'))
+        phase[indices] = spans
+        active[indices] = retained
+        if include_arc:
+            arc[indices] = distances
+        reports.append(dict(domain=domain, **report))
     checkpoint()
     result=dict(source_ids=tuple(row['source_id'] for row in sources),parameters=phase,active=active,
         reports=reports,qualification='autonomous boundary source phase only; authored curves/maps remain on caller thread')

@@ -1,0 +1,18 @@
+{
+  "schema": "toon-outline-preset.v1",
+  "preset_id": "mygo_mu_1080p_fast_batch",
+  "name": "MYGO / MU 高速批渲 1080p 7角色描边（无距离细分）",
+  "category": "OUTLINE",
+  "builtin": true,
+  "version": "13.1",
+  "inherits": "mygo_mu_1080p_standard",
+  "distance_scaling": {
+    "enabled_by_default": false,
+    "description": "关闭距离衰减（避免 CPU 4px 边细分开销），全身/远景批渲提速约 2.5 倍，仍保持 RELATIVE 1080p 标准线宽"
+  },
+  "paired_material_preset": "cel3_mygo_standard",
+  "notes": [
+    "继承 mygo_mu_1080p_standard 全部 7 角色线宽、笔刷与防穿帮配置，仅关闭距离衰减以规避远景 4px CPU 边细分耗时。",
+    "适合动画预览、远景群像批渲或快速多镜抽查；精修单镜与变焦推拉请使用 MYGO / MU 标准 1080p 7角色描边。"
+  ]
+}
