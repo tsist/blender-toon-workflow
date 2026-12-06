@@ -10,7 +10,7 @@ PROP = 'toon53_preset_library_ui'
 _registered = False
 _classes_registered = []
 _descriptor = None
-_ENUM_CACHE = {'outline': [], 'material_lib': [], 'material_tpl': []}
+_ENUM_CACHE = {'outline': [], 'material_lib': [], 'material_tpl': [], 'prompt_lib': [], 'prompt_tpl': []}
 
 
 def _outline_items(self, context):
@@ -47,6 +47,32 @@ def _material_tpl_items(self, context):
     if not items:
         items = [('NONE', '（请先选择材质预设库）', '')]
     _ENUM_CACHE['material_tpl'] = items
+    return items
+
+
+def _prompt_lib_items(self, context):
+    items = []
+    for row in core.list_texture_prompt_templates():
+        tag = '[内置] ' if row['builtin'] else '[自定义] '
+        items.append((row['preset_id'], tag + row['name'], f"包含 {row['template_count']} 套分板生图提示词"))
+    if not items:
+        items = [('NONE', '（无可用贴图提示词模板）', '')]
+    _ENUM_CACHE['prompt_lib'] = items
+    return items
+
+
+def _prompt_tpl_items(self, context):
+    lib_id = getattr(self, 'prompt_library', '')
+    items = []
+    for row in core.list_texture_prompt_templates():
+        if row['preset_id'] == lib_id:
+            for tpl in row['templates']:
+                desc = f"[{tpl.get('recommended_size', '1K')}] {tpl.get('board_scope', '')}"[:160]
+                items.append((tpl['template_id'], tpl['name'], desc))
+            break
+    if not items:
+        items = [('NONE', '（请先选择提示词模板库）', '')]
+    _ENUM_CACHE['prompt_tpl'] = items
     return items
 
 
@@ -107,7 +133,7 @@ class TOON53_PG_preset_library(bpy.types.PropertyGroup):
         name='线色适配',
         items=[
             ('AUTO_FROM_BASE', '按角色材质底色自动派生（推荐）', '新 MU 角色自动生成色相一致的 MYGO 暗化描边色'),
-            ('EXPLICIT_PALETTE', '使用预设锁定色板', '直接套用预设记录的参考线色'),
+            ('EXPLICIT_PALETTE', '使用预设锁定色板', '直接套用预设记录的参考线色（如千早爱音粉棕方案）'),
         ],
         default='AUTO_FROM_BASE',
         options=set(),
@@ -129,6 +155,19 @@ class TOON53_PG_preset_library(bpy.types.PropertyGroup):
     )
     save_material_id: StringProperty(name='新材质库 ID', default='mu_custom_material')
     save_material_name: StringProperty(name='新材质库名称', default='MU 自定义材质预设')
+
+    prompt_library: EnumProperty(
+        name='提示词模板库',
+        description='内置/自定义三渲二角色贴图生图提示词模板库（如 MYGO 爱音伪厚涂模板）',
+        items=_prompt_lib_items,
+        options=set(),
+    )
+    prompt_template: EnumProperty(
+        name='分板提示词',
+        description='选择要复制或导出的 UV 分板生图提示词模板',
+        items=_prompt_tpl_items,
+        options=set(),
+    )
 
     message: StringProperty(name='预设状态', options={'SKIP_SAVE'})
 
@@ -276,6 +315,70 @@ class TOON53_OT_material_preset_save(bpy.types.Operator):
             return {'CANCELLED'}
 
 
+class TOON53_OT_texture_prompt_copy(bpy.types.Operator):
+    bl_idname = 'toon53.texture_prompt_copy'
+    bl_label = '复制提示词到剪贴板'
+    bl_description = '渲染所选三渲二贴图生图提示词模板（自动填充默认色板）并复制到剪贴板'
+    bl_options = {'REGISTER'}
+
+    def execute(self, context):
+        s = _settings(context)
+        try:
+            if s.prompt_library == 'NONE' or s.prompt_template == 'NONE':
+                raise ValueError('请先选择有效的贴图提示词模板库与分板')
+            res = core.render_texture_prompt(s.prompt_library, s.prompt_template)
+            context.window_manager.clipboard = res['prompt']
+            s.message = f"已复制提示词：{res['template_name']} ({len(res['prompt'])}字, 推荐{res['recommended_size']})"
+            self.report({'INFO'}, s.message)
+            return {'FINISHED'}
+        except (ValueError, RuntimeError) as exc:
+            s.message = f'提示词复制失败：{exc}'
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+
+
+class TOON53_OT_texture_prompt_to_text(bpy.types.Operator):
+    bl_idname = 'toon53.texture_prompt_to_text'
+    bl_label = '写入文本编辑器'
+    bl_description = '将所选三渲二贴图提示词模板连同色板参数写入 Blender 文本数据块以便查看和改色'
+    bl_options = {'REGISTER'}
+
+    def execute(self, context):
+        s = _settings(context)
+        try:
+            if s.prompt_library == 'NONE' or s.prompt_template == 'NONE':
+                raise ValueError('请先选择有效的贴图提示词模板库与分板')
+            res = core.render_texture_prompt(s.prompt_library, s.prompt_template)
+            tname = f"TOON_Prompt_{res['template_id']}.txt"
+            tb = bpy.data.texts.get(tname) or bpy.data.texts.new(tname)
+            header = (
+                f"# {res['preset_name']} — {res['template_name']}\n"
+                f"# 推荐尺寸: {res['recommended_size']} | 适用部位: {res['board_scope']}\n"
+                f"# 默认基准肤色: {res['palette'].get('skin_base_hex', '')} | 底纸: {res['palette'].get('canvas_bg_hex', '')}\n\n"
+            )
+            tb.from_string(header + res['prompt'] + '\n')
+            s.message = f"已写入文本块：{tname}"
+            self.report({'INFO'}, s.message)
+            return {'FINISHED'}
+        except (ValueError, RuntimeError) as exc:
+            s.message = f'写入文本失败：{exc}'
+            self.report({'ERROR'}, str(exc))
+            return {'CANCELLED'}
+
+
+def draw_texture_prompt_box(layout, context):
+    """Draw reusable stylized texture generation prompt template picker & copy actions."""
+    s = _settings(context)
+    box = layout.box()
+    box.label(text='贴图生图提示词模板（4K 伪厚涂 / H1·F1 复用）', icon='TEXT')
+    col = box.column(align=True)
+    col.prop(s, 'prompt_library')
+    col.prop(s, 'prompt_template')
+    row = box.row(align=True)
+    row.operator(TOON53_OT_texture_prompt_copy.bl_idname, text='复制提示词', icon='COPYDOWN')
+    row.operator(TOON53_OT_texture_prompt_to_text.bl_idname, text='写入文本编辑', icon='TEXT')
+
+
 def draw_outline_preset_box(layout, context, *, show_save=False):
     """Draw Outline Preset controls (used in LINES stage and unified preset manager)."""
     s = _settings(context)
@@ -325,8 +428,9 @@ def draw_material_preset_box(layout, context, *, show_save=False):
 
 
 def draw_contents(layout, context):
-    """Full advanced section showing both Material and Outline preset management together."""
+    """Full advanced section showing Material, Outline, and Texture Prompt preset management."""
     draw_material_preset_box(layout, context, show_save=True)
+    draw_texture_prompt_box(layout, context)
     draw_outline_preset_box(layout, context, show_save=True)
 
 
@@ -338,6 +442,8 @@ _CLASSES = (
     TOON53_OT_outline_preset_inspect,
     TOON53_OT_material_preset_apply,
     TOON53_OT_material_preset_save,
+    TOON53_OT_texture_prompt_copy,
+    TOON53_OT_texture_prompt_to_text,
 )
 
 

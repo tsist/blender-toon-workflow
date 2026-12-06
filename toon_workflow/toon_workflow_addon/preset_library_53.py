@@ -19,11 +19,13 @@ from pathlib import Path
 
 OUTLINE_SCHEMA = 'toon-outline-preset.v1'
 MATERIAL_SCHEMA = 'toon-template-library-v1'
+PROMPT_TEMPLATE_SCHEMA = 'toon-texture-prompt-template.v1'
 STATE_KEY = 'toon53_outline_preset_state'
 
 BUILTIN_ROOT = Path(__file__).resolve().parent / 'presets'
 BUILTIN_OUTLINE_DIR = BUILTIN_ROOT / 'outline_presets'
 BUILTIN_MATERIAL_DIR = BUILTIN_ROOT / 'material_presets'
+BUILTIN_PROMPT_DIR = BUILTIN_ROOT / 'texture_prompt_templates'
 
 ALL_LINE_CATEGORIES = [
     'outline', 'object', 'intersection', 'smooth',
@@ -88,6 +90,7 @@ def user_presets_root(*, create=False):
     if create:
         (root / 'outline_presets').mkdir(parents=True, exist_ok=True)
         (root / 'material_presets').mkdir(parents=True, exist_ok=True)
+        (root / 'texture_prompt_templates').mkdir(parents=True, exist_ok=True)
     return root
 
 
@@ -188,6 +191,47 @@ def _scan_material_files():
     return entries
 
 
+def _scan_texture_prompt_files():
+    entries = {}
+    search_dirs = [(BUILTIN_PROMPT_DIR, True)]
+    u_dir = user_presets_root(create=False) / 'texture_prompt_templates'
+    if u_dir.is_dir():
+        search_dirs.append((u_dir, False))
+    for folder, is_builtin in search_dirs:
+        if not folder.is_dir():
+            continue
+        for p in sorted(folder.glob('*.json')):
+            try:
+                raw = _read_json(p)
+                if raw.get('schema') != PROMPT_TEMPLATE_SCHEMA:
+                    continue
+                pid = str(raw.get('preset_id') or p.stem)
+                templates = [
+                    {
+                        'template_id': str(t['template_id']),
+                        'name': str(t['name']),
+                        'board_scope': str(t.get('board_scope') or ''),
+                        'recommended_size': str(t.get('recommended_size') or '1K'),
+                        'tags': list(t.get('tags') or []),
+                    }
+                    for t in raw.get('templates', [])
+                    if isinstance(t, dict) and 'template_id' in t and 'name' in t and 'prompt_template' in t
+                ]
+                entries[pid] = {
+                    'preset_id': pid,
+                    'name': str(raw.get('name') or pid),
+                    'category': 'TEXTURE_PROMPT',
+                    'builtin': bool(is_builtin),
+                    'version': str(raw.get('version') or '1.0'),
+                    'path': str(p),
+                    'template_count': len(templates),
+                    'templates': templates,
+                }
+            except Exception:
+                continue
+    return entries
+
+
 def list_outline_presets():
     """Return sorted list of built-in and user outline presets."""
     items = list(_scan_outline_files().values())
@@ -202,13 +246,67 @@ def list_material_presets():
     return items
 
 
+def list_texture_prompt_templates():
+    """Return sorted list of built-in and user stylized texture prompt template packs."""
+    items = list(_scan_texture_prompt_files().values())
+    items.sort(key=lambda r: (0 if r['builtin'] else 1, r['preset_id']))
+    return items
+
+
 def list_all_presets():
-    """Unified catalog of both Material and Outline presets managed by the plugin."""
+    """Unified catalog of Material, Outline, and Texture Prompt templates managed by the plugin."""
     return {
         'builtin_root': str(BUILTIN_ROOT),
         'user_root': str(user_presets_root(create=False)),
         'outline_presets': list_outline_presets(),
         'material_presets': list_material_presets(),
+        'texture_prompt_templates': list_texture_prompt_templates(),
+    }
+
+
+def load_texture_prompt_template(preset_id):
+    """Load and validate a texture prompt template pack JSON by ID or absolute path."""
+    path = Path(preset_id)
+    if path.is_absolute() and path.is_file():
+        raw = _read_json(path)
+        _need(raw.get('schema') == PROMPT_TEMPLATE_SCHEMA, '不支持的贴图提示词模板格式：' + str(raw.get('schema')))
+        return raw, path
+    catalog = _scan_texture_prompt_files()
+    _need(preset_id in catalog, '未找到贴图提示词模板库：' + str(preset_id))
+    path = Path(catalog[preset_id]['path'])
+    raw = _read_json(path)
+    _need(raw.get('schema') == PROMPT_TEMPLATE_SCHEMA, '不支持的贴图提示词模板格式：' + str(raw.get('schema')))
+    return raw, path
+
+
+def render_texture_prompt(preset_id, template_id=None, *, palette_overrides=None):
+    """Render one parameterized board prompt string with default or overridden palette tokens."""
+    doc, _ = load_texture_prompt_template(preset_id)
+    tpls = doc.get('templates') or []
+    _need(bool(tpls), '提示词模板库为空：' + str(preset_id))
+    chosen = (
+        tpls[0]
+        if not template_id
+        else next((t for t in tpls if t.get('template_id') == template_id), None)
+    )
+    _need(chosen is not None, f'模板库 {preset_id} 中未找到分板模板：{template_id}')
+    palette = dict(doc.get('default_palette') or {})
+    if palette_overrides:
+        for k, v in palette_overrides.items():
+            palette[str(k)] = str(v)
+    rendered = str(chosen['prompt_template'])
+    for key, val in palette.items():
+        rendered = rendered.replace('{{' + str(key) + '}}', str(val))
+    return {
+        'preset_id': str(doc.get('preset_id') or preset_id),
+        'preset_name': str(doc.get('name') or preset_id),
+        'template_id': str(chosen['template_id']),
+        'template_name': str(chosen['name']),
+        'recommended_size': str(chosen.get('recommended_size') or '1K'),
+        'board_scope': str(chosen.get('board_scope') or ''),
+        'palette': palette,
+        'prompt': rendered,
+        'iron_rules': list(doc.get('iron_rules') or []),
     }
 
 

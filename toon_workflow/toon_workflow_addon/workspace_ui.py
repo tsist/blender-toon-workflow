@@ -58,8 +58,8 @@ def _panel_draw(layout, context, panel):
 
 
 def _draw_shading(layout, context, _settings, advanced):
-    from . import (cel_ui, component_ui, finish_ui, line_material_ui, media_render_ui,
-                   preset_library_ui, shot_look_ui, style_family_ui, style_set_ui, surface_ui)
+    from . import (asset_viewport_helper, cel_ui, component_ui, finish_ui, line_material_ui,
+                   media_render_ui, preset_library_ui, shot_look_ui, style_family_ui, style_set_ui, surface_ui)
 
     material = getattr(context.object, 'active_material', None)
     if material:
@@ -76,6 +76,9 @@ def _draw_shading(layout, context, _settings, advanced):
     row.operator('toon_surface.restore', text='还原原材质')
     if hasattr(context.scene, preset_library_ui.PROP):
         preset_library_ui.draw_material_preset_box(layout, context, show_save=False)
+    if asset_viewport_helper.has_asset_helper(context.scene):
+        if (body := _section(layout, 'asset_viewport_helper', '资产视口辅助与氛围切换', 'cel_shader', closed=False)) is not None:
+            asset_viewport_helper.draw_asset_helper_box(body, context)
     if advanced:
         _module_sections(layout, context, 'cel_shader', (
             ('preset_library', '三渲二预设库（材质与描边统一管理）', preset_library_ui),

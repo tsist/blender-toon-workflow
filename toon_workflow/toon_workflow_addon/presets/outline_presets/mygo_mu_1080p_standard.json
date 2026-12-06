@@ -5,10 +5,7 @@
   "category": "OUTLINE",
   "builtin": true,
   "version": "13.1",
-  "reference_resolution": [
-    1920,
-    1080
-  ],
+  "reference_resolution": [1920, 1080],
   "size_mode": "RELATIVE",
   "coverage_extent_factor": 1.0,
   "raster_profile": {
@@ -26,28 +23,7 @@
         "object_reference": "",
         "reduction_start": 1.6,
         "reduction_end": 9.0,
-        "curve": [
-          [
-            0.0,
-            1.0
-          ],
-          [
-            0.1,
-            0.99
-          ],
-          [
-            0.35,
-            0.94
-          ],
-          [
-            0.76,
-            0.86
-          ],
-          [
-            1.0,
-            0.82
-          ]
-        ]
+        "curve": [[0.0, 1.0], [0.1, 0.99], [0.35, 0.94], [0.76, 0.86], [1.0, 0.82]]
       },
       "RED_HAIR_INNER": {
         "enabled": true,
@@ -55,28 +31,7 @@
         "object_reference": "",
         "reduction_start": 1.6,
         "reduction_end": 9.0,
-        "curve": [
-          [
-            0.0,
-            1.0
-          ],
-          [
-            0.1,
-            0.98
-          ],
-          [
-            0.35,
-            0.9
-          ],
-          [
-            0.76,
-            0.8
-          ],
-          [
-            1.0,
-            0.78
-          ]
-        ]
+        "curve": [[0.0, 1.0], [0.1, 0.98], [0.35, 0.9], [0.76, 0.8], [1.0, 0.78]]
       },
       "RED_MID_DETAIL": {
         "enabled": true,
@@ -84,28 +39,7 @@
         "object_reference": "",
         "reduction_start": 1.6,
         "reduction_end": 9.0,
-        "curve": [
-          [
-            0.0,
-            1.0
-          ],
-          [
-            0.1,
-            0.99
-          ],
-          [
-            0.35,
-            0.92
-          ],
-          [
-            0.76,
-            0.82
-          ],
-          [
-            1.0,
-            0.8
-          ]
-        ]
+        "curve": [[0.0, 1.0], [0.1, 0.99], [0.35, 0.92], [0.76, 0.82], [1.0, 0.8]]
       },
       "RED_FINE_SAFE": {
         "enabled": true,
@@ -113,40 +47,15 @@
         "object_reference": "",
         "reduction_start": 1.6,
         "reduction_end": 9.0,
-        "curve": [
-          [
-            0.0,
-            1.0
-          ],
-          [
-            0.5,
-            0.92
-          ],
-          [
-            1.0,
-            0.85
-          ]
-        ]
+        "curve": [[0.0, 1.0], [0.5, 0.92], [1.0, 0.85]]
       }
     }
   },
   "shot_scale_presets": {
-    "STANDARD": {
-      "label": "标准 16:9（1.00x）",
-      "multiplier": 1.0
-    },
-    "CLOSEUP_BOLD": {
-      "label": "特写强调（1.08x）",
-      "multiplier": 1.08
-    },
-    "FAR_GROUP": {
-      "label": "远景群像（0.88x）",
-      "multiplier": 0.88
-    },
-    "PORTRAIT_COMP": {
-      "label": "竖屏 9:16 补偿（0.75x）",
-      "multiplier": 0.75
-    }
+    "STANDARD": {"label": "标准 16:9（1.00x）", "multiplier": 1.0},
+    "CLOSEUP_BOLD": {"label": "特写强调（1.08x）", "multiplier": 1.08},
+    "FAR_GROUP": {"label": "远景群像（0.88x）", "multiplier": 0.88},
+    "PORTRAIT_COMP": {"label": "竖屏 9:16 补偿（0.75x）", "multiplier": 0.75}
   },
   "paired_material_preset": "cel3_mygo_standard",
   "roles": [
@@ -160,119 +69,21 @@
       "vis": true,
       "hid": false,
       "routes": [
-        {
-          "category": "outline",
-          "channel": "VISIBLE",
-          "enabled": true,
-          "mode": "SPECIFIC",
-          "include_open": true,
-          "min_angle": 30.0,
-          "max_angle": 180.0
-        },
-        {
-          "category": "smooth",
-          "channel": "VISIBLE",
-          "enabled": true,
-          "mode": "DEFAULT",
-          "include_open": true,
-          "min_angle": 30.0,
-          "max_angle": 180.0
-        },
-        {
-          "category": "selected",
-          "channel": "VISIBLE",
-          "enabled": true,
-          "mode": "DEFAULT",
-          "include_open": true,
-          "min_angle": 30.0,
-          "max_angle": 180.0
-        },
-        {
-          "category": "object",
-          "channel": "VISIBLE",
-          "enabled": true,
-          "mode": "DEFAULT",
-          "include_open": true,
-          "min_angle": 30.0,
-          "max_angle": 180.0
-        }
+        {"category": "outline", "channel": "VISIBLE", "enabled": true, "mode": "SPECIFIC", "include_open": true, "min_angle": 30.0, "max_angle": 180.0},
+        {"category": "smooth", "channel": "VISIBLE", "enabled": true, "mode": "DEFAULT", "include_open": true, "min_angle": 30.0, "max_angle": 180.0},
+        {"category": "selected", "channel": "VISIBLE", "enabled": true, "mode": "DEFAULT", "include_open": true, "min_angle": 30.0, "max_angle": 180.0},
+        {"category": "object", "channel": "VISIBLE", "enabled": true, "mode": "DEFAULT", "include_open": true, "min_angle": 30.0, "max_angle": 180.0}
       ],
       "ix_enabled": true,
       "ix_vis_mode": "SPECIFIC",
       "ix_hid_enabled": false,
       "brushes": {
-        "VISIBLE:DEFAULT": {
-          "native_size": 0.6,
-          "blend_amount": 0.58,
-          "color": [
-            0.355,
-            0.142,
-            0.212
-          ],
-          "wmap": {
-            "layer_name": "描边控制",
-            "missing": "one"
-          },
-          "red": "RED_HAIR_INNER",
-          "weld": true
-        },
-        "HIDDEN:DEFAULT": {
-          "native_size": 0.6,
-          "blend_amount": 0.58,
-          "color": [
-            0.355,
-            0.142,
-            0.212
-          ],
-          "wmap": {
-            "layer_name": "描边控制",
-            "missing": "one"
-          },
-          "red": "RED_HAIR_INNER",
-          "weld": true
-        },
-        "VISIBLE:outline": {
-          "native_size": 0.66,
-          "blend_amount": 0.74,
-          "color": [
-            0.32,
-            0.125,
-            0.19
-          ],
-          "wmap": {
-            "layer_name": "描边控制",
-            "missing": "one"
-          },
-          "red": "RED_OUTER",
-          "weld": true
-        },
-        "VISIBLE:intersection": {
-          "native_size": 0.6,
-          "blend_amount": 0.58,
-          "color": [
-            0.355,
-            0.142,
-            0.212
-          ],
-          "wmap": {
-            "layer_name": "穿插控制",
-            "missing": "zero"
-          },
-          "red": "RED_HAIR_INNER",
-          "weld": true
-        }
+        "VISIBLE:DEFAULT": {"native_size": 0.60, "blend_amount": 0.58, "color": [0.355, 0.142, 0.212], "wmap": {"layer_name": "描边控制", "missing": "one"}, "red": "RED_HAIR_INNER", "weld": true},
+        "HIDDEN:DEFAULT": {"native_size": 0.60, "blend_amount": 0.58, "color": [0.355, 0.142, 0.212], "wmap": {"layer_name": "描边控制", "missing": "one"}, "red": "RED_HAIR_INNER", "weld": true},
+        "VISIBLE:outline": {"native_size": 0.66, "blend_amount": 0.74, "color": [0.320, 0.125, 0.190], "wmap": {"layer_name": "描边控制", "missing": "one"}, "red": "RED_OUTER", "weld": true},
+        "VISIBLE:intersection": {"native_size": 0.60, "blend_amount": 0.58, "color": [0.355, 0.142, 0.212], "wmap": {"layer_name": "穿插控制", "missing": "zero"}, "red": "RED_HAIR_INNER", "weld": true}
       },
-      "ink_derivation": {
-        "value_mult": 0.44,
-        "sat_mult": 1.18,
-        "min_luma": 0.045,
-        "max_luma": 0.28,
-        "warm_shift": [
-          1.02,
-          0.94,
-          0.98
-        ]
-      },
+      "ink_derivation": {"value_mult": 0.44, "sat_mult": 1.18, "min_luma": 0.045, "max_luma": 0.28, "warm_shift": [1.02, 0.94, 0.98]},
       "taper": false,
       "max_gap_px": 2.0
     },
@@ -286,119 +97,21 @@
       "vis": true,
       "hid": false,
       "routes": [
-        {
-          "category": "outline",
-          "channel": "VISIBLE",
-          "enabled": true,
-          "mode": "DEFAULT",
-          "include_open": true,
-          "min_angle": 30.0,
-          "max_angle": 180.0
-        },
-        {
-          "category": "smooth",
-          "channel": "VISIBLE",
-          "enabled": true,
-          "mode": "SPECIFIC",
-          "include_open": true,
-          "min_angle": 30.0,
-          "max_angle": 180.0
-        },
-        {
-          "category": "selected",
-          "channel": "VISIBLE",
-          "enabled": true,
-          "mode": "DEFAULT",
-          "include_open": true,
-          "min_angle": 30.0,
-          "max_angle": 180.0
-        },
-        {
-          "category": "object",
-          "channel": "VISIBLE",
-          "enabled": true,
-          "mode": "DEFAULT",
-          "include_open": true,
-          "min_angle": 30.0,
-          "max_angle": 180.0
-        }
+        {"category": "outline", "channel": "VISIBLE", "enabled": true, "mode": "DEFAULT", "include_open": true, "min_angle": 30.0, "max_angle": 180.0},
+        {"category": "smooth", "channel": "VISIBLE", "enabled": true, "mode": "SPECIFIC", "include_open": true, "min_angle": 30.0, "max_angle": 180.0},
+        {"category": "selected", "channel": "VISIBLE", "enabled": true, "mode": "DEFAULT", "include_open": true, "min_angle": 30.0, "max_angle": 180.0},
+        {"category": "object", "channel": "VISIBLE", "enabled": true, "mode": "DEFAULT", "include_open": true, "min_angle": 30.0, "max_angle": 180.0}
       ],
       "ix_enabled": true,
       "ix_vis_mode": "SPECIFIC",
       "ix_hid_enabled": false,
       "brushes": {
-        "VISIBLE:DEFAULT": {
-          "native_size": 0.68,
-          "blend_amount": 0.82,
-          "color": [
-            0.31,
-            0.135,
-            0.145
-          ],
-          "wmap": {
-            "layer_name": "描边控制",
-            "missing": "one"
-          },
-          "red": "RED_OUTER",
-          "weld": false
-        },
-        "HIDDEN:DEFAULT": {
-          "native_size": 0.68,
-          "blend_amount": 0.82,
-          "color": [
-            0.31,
-            0.135,
-            0.145
-          ],
-          "wmap": {
-            "layer_name": "描边控制",
-            "missing": "one"
-          },
-          "red": "RED_OUTER",
-          "weld": false
-        },
-        "VISIBLE:smooth": {
-          "native_size": 0.7,
-          "blend_amount": 0.7,
-          "color": [
-            0.23,
-            0.092,
-            0.1
-          ],
-          "wmap": {
-            "layer_name": "描边控制",
-            "missing": "one"
-          },
-          "red": "RED_MID_DETAIL",
-          "weld": false
-        },
-        "VISIBLE:intersection": {
-          "native_size": 0.68,
-          "blend_amount": 0.82,
-          "color": [
-            0.31,
-            0.135,
-            0.145
-          ],
-          "wmap": {
-            "layer_name": "穿插控制",
-            "missing": "zero"
-          },
-          "red": "RED_OUTER",
-          "weld": false
-        }
+        "VISIBLE:DEFAULT": {"native_size": 0.68, "blend_amount": 0.82, "color": [0.310, 0.135, 0.145], "wmap": {"layer_name": "描边控制", "missing": "one"}, "red": "RED_OUTER", "weld": false},
+        "HIDDEN:DEFAULT": {"native_size": 0.68, "blend_amount": 0.82, "color": [0.310, 0.135, 0.145], "wmap": {"layer_name": "描边控制", "missing": "one"}, "red": "RED_OUTER", "weld": false},
+        "VISIBLE:smooth": {"native_size": 0.70, "blend_amount": 0.70, "color": [0.230, 0.092, 0.100], "wmap": {"layer_name": "描边控制", "missing": "one"}, "red": "RED_MID_DETAIL", "weld": false},
+        "VISIBLE:intersection": {"native_size": 0.68, "blend_amount": 0.82, "color": [0.310, 0.135, 0.145], "wmap": {"layer_name": "穿插控制", "missing": "zero"}, "red": "RED_OUTER", "weld": false}
       },
-      "ink_derivation": {
-        "value_mult": 0.34,
-        "sat_mult": 1.35,
-        "min_luma": 0.08,
-        "max_luma": 0.24,
-        "warm_shift": [
-          1.1,
-          0.88,
-          0.9
-        ]
-      },
+      "ink_derivation": {"value_mult": 0.34, "sat_mult": 1.35, "min_luma": 0.08, "max_luma": 0.24, "warm_shift": [1.10, 0.88, 0.90]},
       "taper": true,
       "max_gap_px": 2.0
     },
@@ -412,89 +125,19 @@
       "vis": true,
       "hid": false,
       "routes": [
-        {
-          "category": "outline",
-          "channel": "VISIBLE",
-          "enabled": true,
-          "mode": "DEFAULT",
-          "include_open": true,
-          "min_angle": 30.0,
-          "max_angle": 180.0
-        },
-        {
-          "category": "smooth",
-          "channel": "VISIBLE",
-          "enabled": true,
-          "mode": "DEFAULT",
-          "include_open": true,
-          "min_angle": 30.0,
-          "max_angle": 180.0
-        },
-        {
-          "category": "object",
-          "channel": "VISIBLE",
-          "enabled": true,
-          "mode": "DEFAULT",
-          "include_open": true,
-          "min_angle": 30.0,
-          "max_angle": 180.0
-        }
+        {"category": "outline", "channel": "VISIBLE", "enabled": true, "mode": "DEFAULT", "include_open": true, "min_angle": 30.0, "max_angle": 180.0},
+        {"category": "smooth", "channel": "VISIBLE", "enabled": true, "mode": "DEFAULT", "include_open": true, "min_angle": 30.0, "max_angle": 180.0},
+        {"category": "object", "channel": "VISIBLE", "enabled": true, "mode": "DEFAULT", "include_open": true, "min_angle": 30.0, "max_angle": 180.0}
       ],
       "ix_enabled": true,
       "ix_vis_mode": "SPECIFIC",
       "ix_hid_enabled": false,
       "brushes": {
-        "VISIBLE:DEFAULT": {
-          "native_size": 0.64,
-          "blend_amount": 0.85,
-          "color": [
-            0.095,
-            0.045,
-            0.058
-          ],
-          "wmap": null,
-          "red": "RED_MID_DETAIL",
-          "weld": false
-        },
-        "HIDDEN:DEFAULT": {
-          "native_size": 0.64,
-          "blend_amount": 0.85,
-          "color": [
-            0.095,
-            0.045,
-            0.058
-          ],
-          "wmap": null,
-          "red": "RED_MID_DETAIL",
-          "weld": false
-        },
-        "VISIBLE:intersection": {
-          "native_size": 0.64,
-          "blend_amount": 0.85,
-          "color": [
-            0.095,
-            0.045,
-            0.058
-          ],
-          "wmap": {
-            "layer_name": "穿插控制",
-            "missing": "zero"
-          },
-          "red": "RED_MID_DETAIL",
-          "weld": false
-        }
+        "VISIBLE:DEFAULT": {"native_size": 0.64, "blend_amount": 0.85, "color": [0.095, 0.045, 0.058], "wmap": null, "red": "RED_MID_DETAIL", "weld": false},
+        "HIDDEN:DEFAULT": {"native_size": 0.64, "blend_amount": 0.85, "color": [0.095, 0.045, 0.058], "wmap": null, "red": "RED_MID_DETAIL", "weld": false},
+        "VISIBLE:intersection": {"native_size": 0.64, "blend_amount": 0.85, "color": [0.095, 0.045, 0.058], "wmap": {"layer_name": "穿插控制", "missing": "zero"}, "red": "RED_MID_DETAIL", "weld": false}
       },
-      "ink_derivation": {
-        "value_mult": 0.3,
-        "sat_mult": 1.1,
-        "min_luma": 0.03,
-        "max_luma": 0.14,
-        "warm_shift": [
-          1.0,
-          0.95,
-          1.0
-        ]
-      },
+      "ink_derivation": {"value_mult": 0.30, "sat_mult": 1.10, "min_luma": 0.03, "max_luma": 0.14, "warm_shift": [1.0, 0.95, 1.0]},
       "taper": true,
       "max_gap_px": 2.0
     },
@@ -508,74 +151,18 @@
       "vis": true,
       "hid": false,
       "routes": [
-        {
-          "category": "outline",
-          "channel": "VISIBLE",
-          "enabled": true,
-          "mode": "DEFAULT",
-          "include_open": true,
-          "min_angle": 30.0,
-          "max_angle": 180.0
-        },
-        {
-          "category": "smooth",
-          "channel": "VISIBLE",
-          "enabled": true,
-          "mode": "DEFAULT",
-          "include_open": true,
-          "min_angle": 30.0,
-          "max_angle": 180.0
-        },
-        {
-          "category": "object",
-          "channel": "VISIBLE",
-          "enabled": true,
-          "mode": "DEFAULT",
-          "include_open": false,
-          "min_angle": 30.0,
-          "max_angle": 180.0
-        }
+        {"category": "outline", "channel": "VISIBLE", "enabled": true, "mode": "DEFAULT", "include_open": true, "min_angle": 30.0, "max_angle": 180.0},
+        {"category": "smooth", "channel": "VISIBLE", "enabled": true, "mode": "DEFAULT", "include_open": true, "min_angle": 30.0, "max_angle": 180.0},
+        {"category": "object", "channel": "VISIBLE", "enabled": true, "mode": "DEFAULT", "include_open": false, "min_angle": 30.0, "max_angle": 180.0}
       ],
       "ix_enabled": false,
       "ix_vis_mode": "DEFAULT",
       "ix_hid_enabled": false,
       "brushes": {
-        "VISIBLE:DEFAULT": {
-          "native_size": 0.44,
-          "blend_amount": 0.55,
-          "color": [
-            0.285,
-            0.148,
-            0.172
-          ],
-          "wmap": null,
-          "red": "RED_FINE_SAFE",
-          "weld": null
-        },
-        "HIDDEN:DEFAULT": {
-          "native_size": 0.44,
-          "blend_amount": 0.55,
-          "color": [
-            0.285,
-            0.148,
-            0.172
-          ],
-          "wmap": null,
-          "red": "RED_FINE_SAFE",
-          "weld": null
-        }
+        "VISIBLE:DEFAULT": {"native_size": 0.44, "blend_amount": 0.55, "color": [0.285, 0.148, 0.172], "wmap": null, "red": "RED_FINE_SAFE", "weld": null},
+        "HIDDEN:DEFAULT": {"native_size": 0.44, "blend_amount": 0.55, "color": [0.285, 0.148, 0.172], "wmap": null, "red": "RED_FINE_SAFE", "weld": null}
       },
-      "ink_derivation": {
-        "value_mult": 0.48,
-        "sat_mult": 1.15,
-        "min_luma": 0.08,
-        "max_luma": 0.24,
-        "warm_shift": [
-          1.05,
-          0.92,
-          0.96
-        ]
-      },
+      "ink_derivation": {"value_mult": 0.48, "sat_mult": 1.15, "min_luma": 0.08, "max_luma": 0.24, "warm_shift": [1.05, 0.92, 0.96]},
       "taper": false,
       "max_gap_px": 0.0
     },
@@ -590,123 +177,22 @@
       "vis": true,
       "hid": true,
       "routes": [
-        {
-          "category": "outline",
-          "channel": "VISIBLE",
-          "enabled": true,
-          "mode": "DEFAULT",
-          "include_open": true,
-          "min_angle": 30.0,
-          "max_angle": 180.0
-        },
-        {
-          "category": "smooth",
-          "channel": "VISIBLE",
-          "enabled": true,
-          "mode": "DEFAULT",
-          "include_open": true,
-          "min_angle": 30.0,
-          "max_angle": 180.0
-        },
-        {
-          "category": "object",
-          "channel": "VISIBLE",
-          "enabled": false,
-          "mode": "DEFAULT",
-          "include_open": false,
-          "min_angle": 30.0,
-          "max_angle": 180.0
-        },
-        {
-          "category": "outline",
-          "channel": "HIDDEN",
-          "enabled": true,
-          "mode": "DEFAULT",
-          "include_open": true,
-          "min_angle": 30.0,
-          "max_angle": 180.0
-        },
-        {
-          "category": "smooth",
-          "channel": "HIDDEN",
-          "enabled": true,
-          "mode": "DEFAULT",
-          "include_open": true,
-          "min_angle": 30.0,
-          "max_angle": 180.0
-        },
-        {
-          "category": "object",
-          "channel": "HIDDEN",
-          "enabled": false,
-          "mode": "DEFAULT",
-          "include_open": false,
-          "min_angle": 30.0,
-          "max_angle": 180.0
-        }
+        {"category": "outline", "channel": "VISIBLE", "enabled": true, "mode": "DEFAULT", "include_open": true, "min_angle": 30.0, "max_angle": 180.0},
+        {"category": "smooth", "channel": "VISIBLE", "enabled": true, "mode": "DEFAULT", "include_open": true, "min_angle": 30.0, "max_angle": 180.0},
+        {"category": "object", "channel": "VISIBLE", "enabled": false, "mode": "DEFAULT", "include_open": false, "min_angle": 30.0, "max_angle": 180.0},
+        {"category": "outline", "channel": "HIDDEN", "enabled": true, "mode": "DEFAULT", "include_open": true, "min_angle": 30.0, "max_angle": 180.0},
+        {"category": "smooth", "channel": "HIDDEN", "enabled": true, "mode": "DEFAULT", "include_open": true, "min_angle": 30.0, "max_angle": 180.0},
+        {"category": "object", "channel": "HIDDEN", "enabled": false, "mode": "DEFAULT", "include_open": false, "min_angle": 30.0, "max_angle": 180.0}
       ],
       "ix_enabled": true,
       "ix_vis_mode": "SPECIFIC",
       "ix_hid_enabled": false,
       "brushes": {
-        "VISIBLE:DEFAULT": {
-          "native_size": 0.52,
-          "blend_amount": 0.64,
-          "color": [
-            0.34,
-            0.135,
-            0.195
-          ],
-          "wmap": {
-            "layer_name": "五官控制",
-            "missing": "one"
-          },
-          "red": "RED_FINE_SAFE",
-          "weld": false
-        },
-        "HIDDEN:DEFAULT": {
-          "native_size": 0.5,
-          "blend_amount": 0.56,
-          "color": [
-            0.44,
-            0.185,
-            0.255
-          ],
-          "wmap": {
-            "layer_name": "五官控制",
-            "missing": "one"
-          },
-          "red": "RED_FINE_SAFE",
-          "weld": false
-        },
-        "VISIBLE:intersection": {
-          "native_size": 0.52,
-          "blend_amount": 0.64,
-          "color": [
-            0.34,
-            0.135,
-            0.195
-          ],
-          "wmap": {
-            "layer_name": "穿插控制",
-            "missing": "zero"
-          },
-          "red": "RED_FINE_SAFE",
-          "weld": false
-        }
+        "VISIBLE:DEFAULT": {"native_size": 0.52, "blend_amount": 0.64, "color": [0.340, 0.135, 0.195], "wmap": {"layer_name": "五官控制", "missing": "one"}, "red": "RED_FINE_SAFE", "weld": false},
+        "HIDDEN:DEFAULT": {"native_size": 0.50, "blend_amount": 0.56, "color": [0.440, 0.185, 0.255], "wmap": {"layer_name": "五官控制", "missing": "one"}, "red": "RED_FINE_SAFE", "weld": false},
+        "VISIBLE:intersection": {"native_size": 0.52, "blend_amount": 0.64, "color": [0.340, 0.135, 0.195], "wmap": {"layer_name": "穿插控制", "missing": "zero"}, "red": "RED_FINE_SAFE", "weld": false}
       },
-      "ink_derivation": {
-        "value_mult": 0.44,
-        "sat_mult": 1.18,
-        "min_luma": 0.05,
-        "max_luma": 0.28,
-        "hidden_lift": 0.18,
-        "warm_shift": [
-          1.02,
-          0.94,
-          0.98
-        ]
-      },
+      "ink_derivation": {"value_mult": 0.44, "sat_mult": 1.18, "min_luma": 0.05, "max_luma": 0.28, "hidden_lift": 0.18, "warm_shift": [1.02, 0.94, 0.98]},
       "taper": false,
       "max_gap_px": 2.0
     },
@@ -721,102 +207,21 @@
       "vis": true,
       "hid": true,
       "routes": [
-        {
-          "category": "outline",
-          "channel": "VISIBLE",
-          "enabled": false,
-          "mode": "DEFAULT",
-          "include_open": false,
-          "min_angle": 30.0,
-          "max_angle": 180.0
-        },
-        {
-          "category": "smooth",
-          "channel": "VISIBLE",
-          "enabled": true,
-          "mode": "DEFAULT",
-          "include_open": true,
-          "min_angle": 30.0,
-          "max_angle": 180.0
-        },
-        {
-          "category": "object",
-          "channel": "VISIBLE",
-          "enabled": false,
-          "mode": "DEFAULT",
-          "include_open": false,
-          "min_angle": 30.0,
-          "max_angle": 180.0
-        },
-        {
-          "category": "outline",
-          "channel": "HIDDEN",
-          "enabled": false,
-          "mode": "DEFAULT",
-          "include_open": false,
-          "min_angle": 30.0,
-          "max_angle": 180.0
-        },
-        {
-          "category": "smooth",
-          "channel": "HIDDEN",
-          "enabled": true,
-          "mode": "DEFAULT",
-          "include_open": true,
-          "min_angle": 30.0,
-          "max_angle": 180.0
-        },
-        {
-          "category": "object",
-          "channel": "HIDDEN",
-          "enabled": false,
-          "mode": "DEFAULT",
-          "include_open": false,
-          "min_angle": 30.0,
-          "max_angle": 180.0
-        }
+        {"category": "outline", "channel": "VISIBLE", "enabled": false, "mode": "DEFAULT", "include_open": false, "min_angle": 30.0, "max_angle": 180.0},
+        {"category": "smooth", "channel": "VISIBLE", "enabled": true, "mode": "DEFAULT", "include_open": true, "min_angle": 30.0, "max_angle": 180.0},
+        {"category": "object", "channel": "VISIBLE", "enabled": false, "mode": "DEFAULT", "include_open": false, "min_angle": 30.0, "max_angle": 180.0},
+        {"category": "outline", "channel": "HIDDEN", "enabled": false, "mode": "DEFAULT", "include_open": false, "min_angle": 30.0, "max_angle": 180.0},
+        {"category": "smooth", "channel": "HIDDEN", "enabled": true, "mode": "DEFAULT", "include_open": true, "min_angle": 30.0, "max_angle": 180.0},
+        {"category": "object", "channel": "HIDDEN", "enabled": false, "mode": "DEFAULT", "include_open": false, "min_angle": 30.0, "max_angle": 180.0}
       ],
       "ix_enabled": false,
       "ix_vis_mode": "DEFAULT",
       "ix_hid_enabled": false,
       "brushes": {
-        "VISIBLE:DEFAULT": {
-          "native_size": 0.56,
-          "blend_amount": 0.78,
-          "color": [
-            0.165,
-            0.072,
-            0.082
-          ],
-          "wmap": null,
-          "red": "RED_FINE_SAFE",
-          "weld": null
-        },
-        "HIDDEN:DEFAULT": {
-          "native_size": 0.48,
-          "blend_amount": 0.48,
-          "color": [
-            0.28,
-            0.125,
-            0.155
-          ],
-          "wmap": null,
-          "red": "RED_FINE_SAFE",
-          "weld": null
-        }
+        "VISIBLE:DEFAULT": {"native_size": 0.56, "blend_amount": 0.78, "color": [0.165, 0.072, 0.082], "wmap": null, "red": "RED_FINE_SAFE", "weld": null},
+        "HIDDEN:DEFAULT": {"native_size": 0.48, "blend_amount": 0.48, "color": [0.280, 0.125, 0.155], "wmap": null, "red": "RED_FINE_SAFE", "weld": null}
       },
-      "ink_derivation": {
-        "value_mult": 0.26,
-        "sat_mult": 1.2,
-        "min_luma": 0.05,
-        "max_luma": 0.16,
-        "hidden_lift": 0.2,
-        "warm_shift": [
-          1.08,
-          0.88,
-          0.9
-        ]
-      },
+      "ink_derivation": {"value_mult": 0.26, "sat_mult": 1.20, "min_luma": 0.05, "max_luma": 0.16, "hidden_lift": 0.20, "warm_shift": [1.08, 0.88, 0.90]},
       "taper": false,
       "max_gap_px": 0.0
     },
@@ -830,95 +235,25 @@
       "vis": true,
       "hid": false,
       "routes": [
-        {
-          "category": "outline",
-          "channel": "VISIBLE",
-          "enabled": true,
-          "mode": "DEFAULT",
-          "include_open": true,
-          "min_angle": 30.0,
-          "max_angle": 180.0
-        },
-        {
-          "category": "smooth",
-          "channel": "VISIBLE",
-          "enabled": true,
-          "mode": "SPECIFIC",
-          "include_open": true,
-          "min_angle": 45.0,
-          "max_angle": 180.0
-        },
-        {
-          "category": "object",
-          "channel": "VISIBLE",
-          "enabled": false,
-          "mode": "DEFAULT",
-          "include_open": false,
-          "min_angle": 30.0,
-          "max_angle": 180.0
-        }
+        {"category": "outline", "channel": "VISIBLE", "enabled": true, "mode": "DEFAULT", "include_open": true, "min_angle": 30.0, "max_angle": 180.0},
+        {"category": "smooth", "channel": "VISIBLE", "enabled": true, "mode": "SPECIFIC", "include_open": true, "min_angle": 45.0, "max_angle": 180.0},
+        {"category": "object", "channel": "VISIBLE", "enabled": false, "mode": "DEFAULT", "include_open": false, "min_angle": 30.0, "max_angle": 180.0}
       ],
       "ix_enabled": false,
       "ix_vis_mode": "DEFAULT",
       "ix_hid_enabled": false,
       "brushes": {
-        "VISIBLE:DEFAULT": {
-          "native_size": 0.68,
-          "blend_amount": 0.85,
-          "color": [
-            0.22,
-            0.2,
-            0.305
-          ],
-          "wmap": null,
-          "red": "RED_OUTER",
-          "weld": null
-        },
-        "HIDDEN:DEFAULT": {
-          "native_size": 0.68,
-          "blend_amount": 0.85,
-          "color": [
-            0.22,
-            0.2,
-            0.305
-          ],
-          "wmap": null,
-          "red": "RED_OUTER",
-          "weld": null
-        },
-        "VISIBLE:smooth": {
-          "native_size": 0.68,
-          "blend_amount": 0.85,
-          "color": [
-            0.22,
-            0.2,
-            0.305
-          ],
-          "wmap": {
-            "layer_name": "衣缝控制",
-            "missing": "one"
-          },
-          "red": "RED_OUTER",
-          "weld": null
-        }
+        "VISIBLE:DEFAULT": {"native_size": 0.68, "blend_amount": 0.85, "color": [0.220, 0.200, 0.305], "wmap": null, "red": "RED_OUTER", "weld": null},
+        "HIDDEN:DEFAULT": {"native_size": 0.68, "blend_amount": 0.85, "color": [0.220, 0.200, 0.305], "wmap": null, "red": "RED_OUTER", "weld": null},
+        "VISIBLE:smooth": {"native_size": 0.68, "blend_amount": 0.85, "color": [0.220, 0.200, 0.305], "wmap": {"layer_name": "衣缝控制", "missing": "one"}, "red": "RED_OUTER", "weld": null}
       },
-      "ink_derivation": {
-        "value_mult": 0.36,
-        "sat_mult": 1.15,
-        "min_luma": 0.04,
-        "max_luma": 0.25,
-        "warm_shift": [
-          0.96,
-          0.94,
-          1.08
-        ]
-      },
+      "ink_derivation": {"value_mult": 0.36, "sat_mult": 1.15, "min_luma": 0.04, "max_luma": 0.25, "warm_shift": [0.96, 0.94, 1.08]},
       "taper": false,
       "max_gap_px": 0.0
     }
   ],
   "notes": [
-    "标准 1080p 线宽范围为 1.90–2.20 px，采用 coverage_extent_factor=1.0 与 pixel_box.v1。",
+    "基于 MYGO 原版 1080p BD 实测（1.90-2.20 px）与千早爱音 v13.1 标定定稿；统一 coverage_extent_factor=1.0 与 pixel_box.v1。",
     "07_Cloth_Acc 拆分为 outline(DEFAULT, 无遮罩) + smooth(SPECIFIC, 45°折痕, 衣缝控制 missing='one')：常规硬挺制服默认完整出线，软质T恤/针织衫可通过顶点色属性 `衣缝控制` 仅保留腋下缝合线而不影响肩部外轮廓。",
     "内置 360° 眉眼透发防穿帮遮罩（mygo-lf-mask-non-fronthair）与按材质底色自动派生色相一致描边色（支持任意发色/肤色/服装的 MU 新角色）。"
   ]
