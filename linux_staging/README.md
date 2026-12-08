@@ -62,3 +62,10 @@ qualified identity survives registration, subsequent imports, resource use,
 native lifetime, and independent process reopen. An advisory lock, a manifest
 read from a mutable tree, or a read-only alias of writable storage is not
 sufficient. Do not activate, loosen the guard, or infer a CEL/GPU/outline pass.
+
+A separate [protected Linux workbench](workbench/README.md) is now available
+for bounded background activation, native CPU chain and CEL authoring with
+an independently reopened candidate. That entry does not make the staging ZIP
+directly installable and does not qualify a desktop, GPU, or render route.
+
+The protected workbench also qualifies CPU EPS output from a saved managed outline preset.
