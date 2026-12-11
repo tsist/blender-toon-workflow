@@ -101,6 +101,41 @@ def base_command(blender,out_fd):
             '--setenv','PYTHONDONTWRITEBYTECODE','1','--setenv','LC_ALL','C.UTF-8']
 
 
+def accept_author(inside, args, receipt):
+    source = {'file': str(canonical(args.source)), 'expected_sha256': args.sha256}
+    if (receipt.get('operation') != 'inspect-author' or receipt.get('source_sha256') != args.sha256
+            or receipt.get('source_saved') is not False):
+        raise RuntimeError('Author receipt does not match the requested source')
+
+    def read_output(name, expected):
+        with os.fdopen(inside(name, os.O_RDONLY), 'rb') as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise RuntimeError('Expected a regular author-inspection output')
+            raw = stream.read()
+        if digest(raw) != expected:
+            raise RuntimeError('Author-inspection output SHA differs: ' + name)
+        return json.loads(raw)
+
+    author = read_output('toon-author.json', receipt['author_file_sha256'])
+    canonical_author = json.dumps(author['author'], sort_keys=True, ensure_ascii=False,
+                                  separators=(',', ':'), allow_nan=False).encode('utf-8')
+    fingerprint = digest(canonical_author)
+    if (author['schema'] != 'toon-workflow-author-snapshot.v1' or author['source'] != source
+            or author['author_sha256'] != fingerprint or receipt['author_sha256'] != fingerprint):
+        raise RuntimeError('Author snapshot has a different fingerprint or source')
+
+    report = read_output('toon-workflow-report.json', receipt['report_sha256'])
+    descriptor = {'file': str(args.output / 'toon-author.json'), 'expected_sha256': receipt['author_file_sha256']}
+    if (report['schema'] != 'toon-workflow-report.v1' or report['operation'] != 'inspect'
+            or report['status'] != 'passed' or report['source'] != source
+            or report['implementation'] != {'bundle.json': receipt['payload_sha256']}
+            or report['result']['author'] != descriptor or report['result']['author_sha256'] != fingerprint
+            or report['result']['source_saved'] is not False):
+        raise RuntimeError('Report does not describe the verified author snapshot')
+    read_source(args.source, args.sha256, 128 * _MIB)
+    receipt.update(source_unchanged=True, report=str(args.output / 'toon-workflow-report.json'), author=descriptor, outputs=[
+        descriptor, {'file': str(args.output / 'toon-workflow-report.json'), 'expected_sha256': receipt['report_sha256']}])
+
 def execute(args):
     if sys.platform!='linux' or not Path('/usr/bin/bwrap').is_file():
         raise ValueError('Protected workbench requires a qualified Linux bubblewrap installation')
@@ -113,6 +148,8 @@ def execute(args):
     if canonical(args.output.parent,True)!=args.output.parent:
         raise ValueError('Output parent must already exist')
     source=None
+    if args.operation == 'inspect-author' and not (args.scene and args.view_layer):
+        raise ValueError('Author inspection needs explicit --scene and --view-layer names')
     if args.operation!='check':
         if not args.source or not args.sha256:
             raise ValueError('This operation needs --source and --sha256')
@@ -125,6 +162,10 @@ def execute(args):
     request={'operation':args.operation,'object':args.object,'slot':args.slot,
              'template':args.template,'source_sha256':args.sha256,
              'payload_sha256':digest(payload['bundle.json'])}
+    if args.operation == 'inspect-author':
+        request.update(scene=args.scene, view_layer=args.view_layer,
+                       source_file=str(canonical(args.source)), output_dir=str(args.output),
+                       stock_brush=str(blender / '5.3/datafiles/assets/brushes/essentials_brushes-gp_draw.blend'))
     with ExitStack() as stack:
         job_fd=os.open(args.output,os.O_RDONLY|os.O_CLOEXEC|os.O_DIRECTORY|os.O_NOFOLLOW)
         stack.callback(os.close,job_fd)
@@ -155,13 +196,16 @@ def execute(args):
             p=subprocess.run(cmd,pass_fds=fds,stdout=stdout,stderr=stderr,timeout=60)
         if p.returncode:
             raise RuntimeError(f'Blender workbench failed ({p.returncode}); inspect the two job logs')
-        with os.fdopen(inside('workbench.json',os.O_RDONLY),'r',encoding='utf-8') as stream:
+        receipt_name = 'worker-result.json' if args.operation == 'inspect-author' else 'workbench.json'
+        with os.fdopen(inside(receipt_name,os.O_RDONLY),'r',encoding='utf-8') as stream:
             receipt=json.load(stream)
         if receipt.get('payload_sha256')!=request['payload_sha256'] or receipt.get('status')!='passed':
             raise RuntimeError('Missing validated workbench response')
         outputs={'apply':('candidate.blend','candidate_sha256'),
                  'outline-apply':('candidate.blend','candidate_sha256'),
                  'vector-export':('outline.eps','vector_sha256')}
+        if args.operation == 'inspect-author':
+            accept_author(inside, args, receipt)
         if args.operation in outputs:
             filename,key=outputs[args.operation]
             with os.fdopen(inside(filename,os.O_RDONLY),'rb') as stream:
@@ -169,18 +213,27 @@ def execute(args):
                     raise RuntimeError('Candidate SHA changed or was not committed')
         if not os.path.samestat(identity,args.output.stat(follow_symlinks=False)):
             raise RuntimeError('Job directory identity changed before acceptance')
+        if args.operation == 'inspect-author':
+            pending = 'accepted-result.tmp'
+            with os.fdopen(inside(pending, new_flags), 'w', encoding='utf-8') as stream:
+                json.dump(receipt, stream, indent=2)
+                stream.write('\n')
+            os.link(pending, 'workbench.json', src_dir_fd=job_fd, dst_dir_fd=job_fd, follow_symlinks=False)
+            os.unlink(pending, dir_fd=job_fd)
     print(json.dumps(receipt,ensure_ascii=True))
 
 
 if __name__=='__main__':
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('operation',choices=('check','apply','inspect','outline-apply','vector-export'))
+    p.add_argument('operation',choices=('check','apply','inspect','outline-apply','vector-export','inspect-author'))
     p.add_argument('--blender',type=Path,required=True,help='absolute path to Blender executable directory')
     p.add_argument('--stage',type=Path,required=True,help='exact reviewed Linux staging ZIP')
     p.add_argument('--output',type=Path,required=True,help='new private job directory')
     p.add_argument('--source',type=Path)
     p.add_argument('--sha256')
     p.add_argument('--object')
+    p.add_argument('--scene', help='saved scene for inspect-author')
+    p.add_argument('--view-layer', help='saved view layer for inspect-author')
     p.add_argument('--slot',type=int,default=0)
     p.add_argument('--template')
     try:

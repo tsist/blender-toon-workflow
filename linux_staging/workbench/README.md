@@ -26,6 +26,22 @@ python3 -B linux_staging/launch_workbench.py inspect \
     --object 'Named Mesh' --slot 0 --output /absolute/new-cold-inspect
 ```
 
+To inspect saved Toon author settings, supply the scene and view layer explicitly.
+
+```sh
+python3 -B linux_staging/launch_workbench.py inspect-author \
+    --blender /absolute/Blender --stage /absolute/linux-staging.zip \
+    --source /absolute/saved.blend --sha256 EXPECTED_SOURCE_SHA256 \
+    --scene Scene --view-layer ViewLayer --output /absolute/new-inspection
+```
+
+The worker opens a sealed copy of the self-contained source, reads the saved
+author controls, and writes `toon-author.json` and `toon-workflow-report.json`.
+The launcher rereads the source and both outputs and verifies the canonical
+author fingerprint before writing the final `workbench.json` receipt. Use this
+entry point for Linux 1.0.1 author inspection. External assets and historical
+geometry-backed Toon state require a separate workflow.
+
 The protected workbench can also author the shipped fast outline preset and
 read it back as EPS from a separately reopened candidate:
 
@@ -64,8 +80,7 @@ auto-execution disabled and offline mode; this does not claim a host network
 namespace, or permit use of untrusted Blender files.
 
 No native graphic viewport, GPU path, joint render,
-or arbitrary extension action is proven by this route. Supported operations
-are exactly the five commands above. A working standalone ELF or complete
+or arbitrary extension action is proven by this route. The six commands above describe the supported operations. A working standalone ELF or complete
 panel registration is not proof of those other behaviors. Keep prior accepted
 output untouched until a new production workflow is qualified.
 
@@ -75,4 +90,12 @@ Run the fixture smoke (it creates its own source and does not render):
 python3 -B tests/linux_workbench/smoke.py \
     --blender /absolute/Blender --stage /absolute/linux-staging.zip \
     --output /absolute/new-proof
+```
+
+Run the saved-author inspection fixture separately with a fresh output directory.
+
+```sh
+python3 -B tests/linux_source_inspect.py \
+    --blender /absolute/Blender --stage /absolute/linux-staging.zip \
+    --output /absolute/new-author-proof
 ```

@@ -65,9 +65,23 @@ def input_source(r):
     require(bpy.ops.wm.open_mainfile(filepath=str(source),load_ui=False,use_scripts=False)=={'FINISHED'},
             'Source snapshot could not be opened')
     brushes=Path(bpy.utils.system_resource('DATAFILES'))/'assets/brushes/essentials_brushes-gp_draw.blend'
-    actual=bpy.utils.blend_paths(absolute=True,packed=False,local=False)
-    require(not bpy.data.libraries and not any(Path(path)!=brushes for path in actual),
-            'Only trusted, self-contained Blender sources are supported')
+    if r['operation'] == 'inspect-author':
+        # The default scene records a stock brush as material append provenance.
+        # A path relative to the original .blend resolves differently in /input.
+        allowed = {str(brushes), r['stock_brush'],
+                   '//' + os.path.relpath(r['stock_brush'], Path(r['source_file']).parent)}
+        raw = set(bpy.utils.blend_paths(absolute=False, packed=False, local=False))
+        provenance = {mat.library_weak_reference.filepath for mat in bpy.data.materials
+                      if mat.library_weak_reference}
+        required = []
+        bpy.data.file_path_foreach(lambda owner, path, meta: required.append(path) if path else None,
+                                   flags={'SKIP_PACKED', 'SKIP_WEAK_REFERENCES'})
+        require(not bpy.data.libraries and not required and raw <= allowed & provenance,
+                'Only self-contained author sources and stock brush provenance are supported')
+    else:
+        actual=bpy.utils.blend_paths(absolute=True,packed=False,local=False)
+        require(not bpy.data.libraries and not any(Path(path)!=brushes for path in actual),
+                'Only trusted, self-contained Blender sources are supported')
     return source
 
 
@@ -146,6 +160,47 @@ def outline_work(module,r,out):
     require(out['source_sha256']==r['source_sha256'],'Frozen source SHA changed')
 
 
+def inspect_author(module, request, receipt):
+    source = input_source(request)
+    scene = bpy.data.scenes[request['scene']]
+    bpy.context.window.scene = scene
+    bpy.context.window.view_layer = scene.view_layers[request['view_layer']]
+
+    prefix = module + '.toon_workflow_addon.'
+    workflow = importlib.import_module(prefix + 'joint_workflow')
+    family = importlib.import_module(prefix + 'style_family_ui')
+    if family.settings(bpy.context).receipt:
+        family.inspect_current(bpy.context)
+    workflow.admit_legacy(scene)
+    workflow._resources({'resources': []})
+    importlib.import_module(prefix + 'joint_render')._admit_drivers()
+    settings = scene.toon_viewport_preview
+    if settings.curve_tree is not None:
+        workflow.pencil('curve_editor').synchronize(scene)
+        require(not settings.curve_error, 'Author curves need repair before inspection')
+
+    author = workflow.capture_author(scene)
+    fingerprint = workflow.fingerprint(author)
+    source_descriptor = {'file': request['source_file'], 'expected_sha256': request['source_sha256']}
+    snapshot = {'schema': 'toon-workflow-author-snapshot.v1', 'source': source_descriptor,
+                'author': author, 'author_sha256': fingerprint}
+    author_file = Path('/work/toon-author.json')
+    workflow._write(author_file, snapshot)
+    author_sha = sha(author_file)
+    report = {'schema': 'toon-workflow-report.v1', 'status': 'passed', 'operation': 'inspect',
+              'source': source_descriptor, 'source_text_executed': False, 'artistic_approval': False,
+              'implementation': {'bundle.json': request['payload_sha256']},
+              'result': {'author': {'file': str(Path(request['output_dir']) / author_file.name),
+                                    'expected_sha256': author_sha},
+                         'author_sha256': fingerprint, 'source_saved': False,
+                         'legacy_geometry_policy': 'reject; no migration'}}
+    report_file = Path('/work/toon-workflow-report.json')
+    workflow._write(report_file, report)
+    require(sha(source) == request['source_sha256'], 'Author source snapshot changed')
+    receipt.update(source_sha256=request['source_sha256'], source_saved=False, author_sha256=fingerprint,
+                   author_file_sha256=author_sha, report_sha256=sha(report_file))
+
+
 def main():
     r=json.loads(Path('/input/request.json').read_text())
     module,domain,rt,native,root=setup(r)
@@ -158,6 +213,8 @@ def main():
         verify_chain(native)
         out['native_chain']=True
         out['readonly_payload']=True
+    elif r['operation'] == 'inspect-author':
+        inspect_author(module, r, out)
     elif r['operation'] in ('outline-apply','vector-export'):
         outline_work(module,r,out)
     else:
@@ -183,7 +240,8 @@ def main():
             and not domain._active and rt._owner._active is None
             and module not in bpy.context.preferences.addons
             and not hasattr(bpy.types.Scene,'toon_viewport_preview'),'Toon cleanup was incomplete')
-    with Path('/work/workbench.json').open('x',encoding='utf-8') as stream:
+    receipt_name = 'worker-result.json' if r['operation'] == 'inspect-author' else 'workbench.json'
+    with (Path('/work') / receipt_name).open('x',encoding='utf-8') as stream:
         json.dump(out,stream,indent=2,ensure_ascii=True)
         stream.write('\n')
 
