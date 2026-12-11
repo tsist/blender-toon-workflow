@@ -16,7 +16,7 @@ import copy
 import hashlib
 import json
 import math
-import types
+from functools import partial
 
 from .backend import pencil
 
@@ -399,92 +399,35 @@ def _source_layers(layers, snapshot):
 
 
 def layer_builder(snapshot):
-    """Filter source edges before surface brush sampling, on a private copy.
-
-    PRESET's UV/color brushes require a supporting opaque face. Eye-only edges
-    deliberately have none after the visibility capture drops transparent
-    triangles. Suppress these primitives before those brushes consume them;
-    retaining original source-edge IDs protects all parent topology contracts.
-    The trusted, pinned backend function and its module globals stay intact.
-    """
-    import inspect
-    strokes=pencil('strokes')
-    source=inspect.getsource(strokes.build_layers_steps)
-    seam='    layers=line_functions.apply(geometry,plan,layers)'
-    if source.count(seam)!=1:
-        raise ValueError('Pencil layer-builder seam changed; eye adapter needs review')
-    source=source.replace(seam,'    layers=_eye_filter(layers,_eye_snapshot)\n'+seam)
-    namespace=dict(strokes.__dict__,_eye_filter=_source_layers,_eye_snapshot=snapshot)
-    exec(compile(source,'<trusted-toon-eye-layer-builder>','exec'),namespace)
-    return namespace['build_layers_steps']
+    """Remove eye-only sources before surface brush sampling in each Line."""
+    return partial(pencil('strokes').build_layers_steps, source_filter=partial(_source_layers, snapshot=snapshot))
 
 
 def renderer(snapshot, *, base_renderer=None):
-    """Create a private optical COLOR renderer; never patch backend globals."""
+    """Apply optical eye transmission after the authored brush and material color."""
     drawing = pencil('drawing')
-    base_renderer = drawing.Renderer if base_renderer is None else base_renderer
+    base = drawing.Renderer if base_renderer is None else base_renderer
     source = _glsl(snapshot)
-    # This existing static uploader creates an owning RGBA32F texture with
-    # width 2048. No Pencil global state or source data is modified.
     texture = drawing.Renderer._alpha_texture(_triangle_rows(snapshot))
-    original_shader = base_renderer.__init__.__globals__['_shader']
-    marker = 'fragColor=vec4(rgb*alpha,alpha);'
-    injected = [0]
 
-    def shader(*args, **kwargs):
-        args = list(args)
-        if len(args) >= 4 and marker in args[3]:
-            fragment = args[3]
+    class ManagedEyeRenderer(base):
+        def build_line_shader(self, inputs, constants, vertex, fragment, interface, samplers, **options):
+            marker = 'fragColor=vec4(rgb*alpha,alpha);'
             if fragment.count(marker) != 1 or fragment.count('void main(){') != 1:
                 raise ValueError('Pencil line fragment shape changed; eye adapter needs review')
-            fragment = fragment.replace('void main(){', source+'\nvoid main(){', 1)
-            args[3] = fragment.replace(marker,
-                'if(depthRange.z<0.5){rgb=managedEye(rgb,point);}\n'+marker, 1)
-            if len(args) > 5:
-                samplers = list(args[5])
-                if samplers not in (['triangleWorld','bvhNodes','sourceAlphaReferences','sourceAlphaKnots','lineFunctionPolicies','brushEffectRecords','brushEffectPixels'], ['triangleWorld','bvhNodes','sourceAlphaReferences','sourceAlphaKnots','lineFunctionPolicies','brushEffectRecords','brushEffectPixels','toonInkUV']):
-                    raise ValueError('Pencil line sampler layout changed; eye adapter needs review')
-                args[5] = samplers+['managedEyeTriangles']
-            else:
-                samplers = list(kwargs.get('samplers', ()))
-                if samplers not in (['triangleWorld','bvhNodes','sourceAlphaReferences','sourceAlphaKnots','lineFunctionPolicies','brushEffectRecords','brushEffectPixels'], ['triangleWorld','bvhNodes','sourceAlphaReferences','sourceAlphaKnots','lineFunctionPolicies','brushEffectRecords','brushEffectPixels','toonInkUV']):
-                    raise ValueError('Pencil line sampler layout changed; eye adapter needs review')
-                kwargs['samplers'] = samplers+['managedEyeTriangles']
-            injected[0] += 1
-        return original_shader(*args, **kwargs)
+            fragment = fragment.replace('void main(){', source + '\nvoid main(){', 1)
+            fragment = fragment.replace(marker, 'if(depthRange.z<0.5){rgb=managedEye(rgb,point);}\n' + marker, 1)
+            return super().build_line_shader(inputs, constants, vertex, fragment, interface,
+                                            [*samplers, 'managedEyeTriangles'], **options)
 
-    original = base_renderer.__init__
-    globals_copy = dict(original.__globals__)
-    globals_copy['_shader'] = shader
-    initialize = types.FunctionType(original.__code__, globals_copy, original.__name__,
-                                    original.__defaults__, original.__closure__)
+        def bind_line_samplers(self, shader):
+            super().bind_line_samplers(shader)
+            shader.uniform_sampler('managedEyeTriangles', texture)
 
-    original_render = base_renderer.render_steps
-    render_globals = dict(original_render.__globals__)
-    original_batch = render_globals['_line_batch']
+        def render_steps(self, geometry, matrix, projected, settings, width, height, scale, supports,
+                         *, world=None, layers=None, depth=None):
+            selected = _source_layers(layers, snapshot)
+            yield from super().render_steps(geometry, matrix, projected, settings, width, height, scale,
+                                            supports, world=world, layers=selected, depth=depth)
 
-    def line_batch(real_shader, *args, **kwargs):
-        # A real GPUShader must reach batch_for_shader. Bind its private table
-        # only after binding that actual shader, immediately before batching.
-        real_shader.bind()
-        real_shader.uniform_sampler('managedEyeTriangles', texture)
-        return original_batch(real_shader, *args, **kwargs)
-
-    render_globals['_line_batch'] = line_batch
-    render_original = types.FunctionType(original_render.__code__, render_globals,
-        original_render.__name__, original_render.__defaults__, original_render.__closure__)
-    render_original.__kwdefaults__ = original_render.__kwdefaults__
-
-    def render_steps(self, geometry, matrix, projected, settings, width, height, scale, supports,
-                     *, world=None, layers=None, depth=None):
-        selected = _source_layers(layers, snapshot)
-        yield from render_original(self, geometry, matrix, projected, settings,
-            width, height, scale, supports, world=world, layers=selected, depth=depth)
-
-    cls = type('ManagedEyeRenderer', (base_renderer,),
-               {'__init__': initialize, 'render_steps': render_steps})
-    result = cls()
-    if injected[0] != 1:
-        raise ValueError('Expected exactly one managed eye COLOR fragment injection')
-    result._managed_eye_triangle_texture = texture
-    return result
+    return ManagedEyeRenderer()

@@ -22,6 +22,7 @@ SUPPORTED = {'PRESET': {'outline','object', 'intersection', 'smoothing', 'materi
              'BASIC': {'outline', 'material_id', 'selected_edges', 'normal_angle', 'wireframe'}}
 MAX_ELEMENTS = 128  # Product admission bound, not a native format limit.
 DEFAULT_BUDGET = 512 * 1024 * 1024
+EXR_TILE_ROWS = 64
 _ID = re.compile(r'[A-Za-z0-9_]{1,32}\Z')
 PRIMITIVE_ARRAYS = ('projected', 'world', 'supports', 'widths', 'alphas',
                     'alpha_source_ids', 'source_indices', 'source_mesh_indices',
@@ -97,11 +98,13 @@ def admit(width,height,count,budget=DEFAULT_BUDGET,*,depth=False):
     if width>8192 or height>8192 or width*height>16777216:
         raise ValueError('Element frame exceeds 8192 pixels per side or 16777216 total pixels')
     # GPU base + sample scratch (60 B/px), readback (16), resident RGBA
-    # arrays plus two native pass copies (48/pass). Geometry/driver use is
+    # and native Render Result (32/pass), plus one native writer tile.
+    # Geometry/driver use is
     # scene dependent; the reserve is admission accounting, not a hard cap.
     if type(depth) is not bool:raise ValueError('Depth precision admission flag must be boolean')
     # Depth promotes three resident RGBA surfaces from16F to32F (+24 B/px).
-    estimate=width*height*(76+(24 if depth else 0)+48*(count+1))+64*1024*1024
+    estimate=width*height*(76+(24 if depth else 0)+32*(count+1))+64*1024*1024
+    estimate+=width*min(height,EXR_TILE_ROWS)*16*(count+1)
     if estimate>budget: raise ValueError('分层输出预计缓冲超预算：'+str(estimate)+' > '+str(budget)+' 字节')
     return dict(estimated_buffer_bytes=estimate,budget_bytes=budget,geometry_and_driver_hard_cap=False)
 
@@ -110,7 +113,7 @@ def combined_layers(layers):
     return [row for row in layers if not row['elements_only']]
 
 
-def select_layers(layers,element,*,return_masks=False):
+def select_layers(layers,element,*,return_masks=False,share_full_layers=False):
     """Mask all primitive arrays together; never rechain or split brush buckets."""
     result=[];masks=[]
     bits=sum(BITS[n] for n in CATEGORIES if element[n+'_on'])
@@ -130,11 +133,22 @@ def select_layers(layers,element,*,return_masks=False):
         else: raise ValueError('Invalid source visibility channel')
         mask=(layer['category_bits'] & bits)!=0
         if not np.any(mask): continue
+        if (share_full_layers and channel==selected_channel and mask.ndim==1 and mask.all()
+                and all(isinstance(layer[name],np.ndarray) and layer[name].ndim and len(layer[name])==len(mask)
+                        for name in PRIMITIVE_ARRAYS if name in layer)):
+            result.append(layer);masks.append(mask)
+            continue
         selected=layer.copy(); selected['visibility']=selected_channel
         for name in PRIMITIVE_ARRAYS:
             if name in layer: selected[name]=layer[name][mask]
         result.append(selected);masks.append(mask)
     return (result,masks) if return_masks else result
+
+
+def matches_combined_color(element, selected, combined):
+    """An ordered identity match also certifies the original per-stroke fields."""
+    return (element['type']=='COLOR' and len(selected)==len(combined)
+            and all(left is right for left,right in zip(selected,combined)))
 
 
 def with_background(pixels,background):
@@ -156,7 +170,8 @@ def basic_layers(geometry,frame,settings):
         segments.append(row.vertices[row.edges[ids]])
         supports.append(np.where(row.triangle_supports[ids]>=0,row.triangle_supports[ids]+row.face_offset,0).astype(np.float32))
         bits=np.zeros(len(row.edges),np.uint16)
-        if settings.silhouette: bits[row.silhouettes(frame['view'],frame['perspective'])]|=BITS['outline']
+        if settings.silhouette:
+            bits[row.silhouettes(frame['view'],frame['perspective'],exclude_orthographic_grazing=True)]|=BITS['outline']
         if settings.open_edges: bits[row.counts<=1]|=BITS['outline']
         if settings.marked_edges: bits[row.marks]|=BITS['selected_edges']
         if getattr(settings,'wireframe_edges',False):

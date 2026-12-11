@@ -116,14 +116,17 @@ def request(path,context,*,elements=None,frames=None,keyed_only=False,prefix='li
     scene=context.scene
     try:
         with scoped(scene,context.view_layer.name):
+            options = dict(elements=elements)
+            if elements is not None:
+                options['memory_budget_bytes'] = scene.toon_viewport_preview.element_budget_mb * 1024 * 1024
             if frames is not None or keyed_only:
                 frames=keyed_frames(scene) if keyed_only else frames
                 if not frames:raise ValueError('No keyed frames in the requested scene range')
                 from pathlib import Path
                 target=Path(path)
                 if target.suffix.lower() in ('.png','.exr'):prefix,extension,path=target.stem,target.suffix.lower(),target.parent
-                submitted=sequence_output.request(path,prefix,frames,extension,context,elements=elements);owner=sequence_output
-            else:submitted=render_output.request(path,context,elements=elements);owner=render_output
+                submitted=sequence_output.request(path,prefix,frames,extension,context,**options);owner=sequence_output
+            else:submitted=render_output.request(path,context,**options);owner=render_output
         return preferences.watch(scene,owner,submitted)
     except Exception as error:
         if preferences.configuration(scene)['abort_on_error']:raise

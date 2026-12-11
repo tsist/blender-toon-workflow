@@ -2,11 +2,22 @@
 """Owned brush consumer: stable source randomness, strokes and GPU map records."""
 import hashlib
 import math
+from os import environ
 import numpy as np
 from . import brush_effects as E
 
 STRIDE=21
 HEADER=32
+_PRIMITIVE_BUDGET=1_000_000
+_BATCH_PRIMITIVES=16_384
+_DEFAULT_NUMPY_ERRORS=dict(divide='warn',over='warn',under='ignore',invalid='warn')
+_REDUCTION_LAYOUT='reduction3.v1'
+_RESAMPLED_FIELDS=('projected','world','widths','alphas')
+_DEFAULT_STROKE=E.defaults()['stroke']
+_CONSTANT_STROKE_FIELDS=tuple(key for key in _DEFAULT_STROKE if key not in (
+    'size','stroke_type','seed','length','length_random','space','space_random',
+    'distortion_cycles','distortion_cycles_random','distortion_amount','distortion_random',
+    'distortion_phase','distortion_phase_random'))
 PRIMITIVE_KEYS=('projected','world','supports','widths','alphas','alpha_source_ids','preclassified',
     'source_indices','source_mesh_indices','source_kinds','category_bits','brush_phase','rgb_endpoints','line_function_policy')
 
@@ -21,7 +32,8 @@ def _phase(layer,index):
     if 'brush_phase' in layer:return np.asarray(layer['brush_phase'][index],np.float64)
     projected=np.asarray(layer['projected'][index,:,:2])
     p=np.asarray(projected,np.float64)
-    rid=layer.get('alpha_source_ids',np.full(len(layer['projected']),-1))[index]
+    ids=layer.get('alpha_source_ids')
+    rid=-1 if ids is None else ids[index]
     if rid<0:return np.array([0.,1.])
     ref=layer['alpha_references'][rid];xy=np.asarray(ref['xy']);d=xy[1]-xy[0];l2=np.dot(d,d)
     q=np.clip((p-xy[0])@d/l2,0,1) if l2 else np.zeros(2)
@@ -69,6 +81,52 @@ def _surface(geometry,world,supports,m):
             raise ValueError('Surface texture requires a supporting evaluated face')
     return uv,rgba
 
+
+def _reduction_phases(layer, count, checkpoint):
+    """Project complete float64 reference segments in bounded batches."""
+    result = np.empty((count, 2), np.float64)
+    result[:] = (0., 1.)
+    ids = layer.get('alpha_source_ids')
+    if ids is None:
+        return result
+    from .source_alpha_columns import References
+    references = layer.get('alpha_references', ())
+    for first in range(0, count, 1024):
+        if checkpoint is not None:
+            checkpoint()
+        local_ids = np.asarray(ids[first:first + 1024])
+        rows = np.flatnonzero(local_ids >= 0)
+        if not len(rows):
+            continue
+        indices = rows + first
+        if isinstance(references, References):
+            selected = local_ids[rows]
+            xy, phase = references.xy[selected], references.phases[selected]
+        else:
+            refs = [references[i] for i in local_ids[rows]]
+            xy_rows = [ref['xy'] for ref in refs]
+            phase_rows = [ref.get('function', {}).get('phase', (0., 1.)) for ref in refs]
+            xy, phase = np.asarray(xy_rows), np.asarray(phase_rows)
+            if (xy.dtype != np.float64 or phase.dtype != np.float64
+                    or xy.shape != (len(rows), 2, 2) or phase.shape != (len(rows), 2)
+                    or any(np.asarray(p).dtype != np.float64 for p in xy_rows)
+                    or any(np.asarray(p).dtype != np.float64 for p in phase_rows)):
+                result[indices] = [_phase(layer, i) for i in indices]
+                continue
+        projected = layer['projected'][indices, :, :2]
+        delta = xy[:, 1] - xy[:, 0]
+        denom = (delta[:, None, :] @ delta[:, :, None])[:, 0, 0]
+        numer = ((projected.astype(np.float64) - xy[:, :1]) @ delta[:, :, None])[:, :, 0]
+        q = np.divide(numer, denom[:, None], out=np.zeros_like(numer), where=denom[:, None] != 0)
+        np.clip(q, 0., 1., out=q)
+        quantized = xy.astype(projected.dtype)
+        at_start = (projected == quantized[:, :1]).all(axis=2)
+        at_end = (projected == quantized[:, 1:]).all(axis=2)
+        q[at_start & ~at_end] = 0.
+        q[at_end & ~at_start] = 1.
+        result[indices] = phase[:, :1] + q * (phase[:, 1:] - phase[:, :1])
+    return result
+
 def _map_coordinates(geometry,layer,index,m,width,height):
     world=layer['world'][index]
     if m['uv_source']=='SCREEN':uv=layer['projected'][index,:,:2]/[width,height]
@@ -80,35 +138,233 @@ def _map_coordinates(geometry,layer,index,m,width,height):
         if m['uv_source']=='UV':uv=surface
     return uv,rgba
 
-def apply_layers(geometry,plan,layers,view,width,height,scale=1.,projection=None):
-    rows=E.records(plan['raw'])
+def compact_raster_enabled():
+    return environ.get('TOON_OUTLINE_COMPACT_BRUSH') == '1'
+
+
+def apply_layers(geometry,plan,layers,view,width,height,scale=1.,projection=None,*,checkpoint=None, effects=None, compact_reduction=False):
+    rows=E.records(plan['raw']) if effects is None else effects
     if not rows:return layers,dict(schema=E.SCHEMA,active_actuals=[])
     output=[];reports=[]
     for layer in layers:
+        if checkpoint is not None:checkpoint()
         actual=layer.get('actual_brush');row=rows.get(actual)
         if row is None or E.neutral(row):output.append(layer);continue
-        styled,report=_apply(geometry,layer,row,view,width,height,scale,projection=projection)
+        styled,report=_apply(geometry,layer,row,view,width,height,scale,projection=projection,checkpoint=checkpoint,
+                             compact_reduction=compact_reduction)
         output.append(styled);reports.append(dict(actual=actual,**report))
     return output,dict(schema=E.SCHEMA,active_actuals=[x['actual'] for x in reports],layers=reports,
         model='autonomous portable brush authors; native pixel equivalence not claimed')
 
-def _apply(geometry,layer,row,view,width,height,scale,projection=None):
+def _reduction_only(row):
+    stroke=row['stroke']
+    return (
+        stroke['stroke_type'] in ('CONTINUOUS','NORMAL')
+        and all(stroke[key]==_DEFAULT_STROKE[key] for key in _CONSTANT_STROKE_FIELDS)
+        and row['shape']['stretch_random']==row['shape']['angle_random']==0
+        and not (row['curves']['size_enabled'] or row['curves']['alpha_enabled'])
+        and all(not m['enabled'] and m['uv_source']=='STROKE' for m in row['maps'].values())
+        and any(reduction['enabled'] for channel in row['reduction'].values() for reduction in channel.values())
+    )
+
+
+def _distance_factors(geometry,layer,row,eye):
+    channel=layer['visibility'] if layer['visibility']!='BOTH' else 'VISIBLE'
+    for kind, reduction in row['reduction'][channel].items():
+        if reduction['enabled']:
+            origin=eye
+            if reduction['refer_object_on']:
+                refs=getattr(geometry,'reference_points',{})
+                name=reduction['object_reference']
+                if name not in refs:raise ValueError('Distance reference object missing: '+name)
+                origin=np.asarray(refs[name])
+            yield kind, reduction, origin
+
+
+def _reduction_constants(row):
+    shape=row['shape']
+    return ((max(.01,shape['stretch']),math.radians(shape['angle']),shape['groove'],shape['groove_number']),
+            (*row['raster']['pixel_aspect'],1.,('SIMPLE','NORMAL','MULTIPLE').index(shape['type'])))
+
+
+def _reduction_dense_rows(records,row):
+    dense=np.zeros((len(records),STRIDE,4),np.float32)
+    dense[:,0],dense[:,1]=_reduction_constants(row)
+    dense[:,2]=records[:,0]
+    dense[:,8:18]=1.
+    dense[:,18]=records[:,1]
+    dense[:,19,:3]=1.
+    dense[:,20]=records[:,2]
+    return dense
+
+
+def _scalar_reduction_lengths(delta):
+    return np.fromiter(map(np.linalg.norm,delta),dtype=np.float64,count=len(delta))
+
+
+def _reduction_lengths(delta):
+    """Admit a batch norm only if both of its downstream uses are fixed."""
+    if np.geterr() != _DEFAULT_NUMPY_ERRORS or not np.isfinite(delta).all():
+        return _scalar_reduction_lengths(delta)
+    absolute = np.abs(delta)
+    # Both nonzero squares, their sum and its square root stay normal f64.
+    safe = np.all((absolute == 0.) | ((absolute >= 2.**-400) & (absolute <= 2.**400)),axis=1)
+    indices = np.flatnonzero(safe)
+    values = np.empty(len(delta),np.float64)
+    if len(indices):
+        elements = delta[indices]
+        approximate = np.sqrt(elements[:,0]*elements[:,0] + elements[:,1]*elements[:,1])
+        zeros = approximate == 0.
+        values[indices[zeros]] = 0.
+        safe[indices[~zeros]] = False
+        plain = (approximate >= 2.*np.finfo(np.float32).tiny) & (approximate <= 4*_PRIMITIVE_BUDGET)
+        lengths = approximate[plain]
+        proposed = indices[plain]
+        # Enclose separately rounded products/sum or a contracted dot product,
+        # followed by sqrt. No cancellation occurs in the sum of squares.
+        band = (32.*np.finfo(np.float64).eps)*lengths
+        low = np.nextafter(lengths-band,-np.inf)
+        high = np.nextafter(lengths+band,np.inf)
+        same_steps = np.ceil(low/4.) == np.ceil(high/4.)
+        same_storage = low.astype(np.float32) == high.astype(np.float32)
+        accepted = same_steps & same_storage & (high <= 4*_PRIMITIVE_BUDGET)
+        values[proposed[accepted]] = lengths[accepted]
+        safe[proposed[accepted]] = True
+    if not np.all(safe):
+        values[~safe] = _scalar_reduction_lengths(delta[~safe])
+    return values
+
+
+def _apply_reduction(geometry,layer,row,view,projection,checkpoint=None,*,compact=False):
+    original=np.asarray(layer['projected'],np.float64)
+    count=len(original)
+    eye=np.linalg.inv(np.asarray(view,np.float64))[:3,3]
+    delta=original[:,1]-original[:,0]
+    lengths = _reduction_lengths(delta[:, :2])
+    if np.any(lengths>4*_PRIMITIVE_BUDGET):
+        raise ValueError('Authored brush primitive budget exceeded; no partial output')
+    segments=np.maximum(1,np.ceil(lengths/4).astype(np.int64))
+    total=int(segments.sum())
+    if total>_PRIMITIVE_BUDGET:
+        raise ValueError('Authored brush primitive budget exceeded; no partial output')
+    ids=np.repeat(np.arange(count),segments)
+    phases=layer.get('brush_phase')
+    if phases is None:
+        phases = _reduction_phases(layer, count, checkpoint)
+    phases=np.asarray(phases,np.float64).reshape(-1,2)
+    reductions=tuple(_distance_factors(geometry,layer,row,eye)) if total else ()
+    starts=np.cumsum(segments)-segments
+    size=row['stroke']['size']
+    records=np.zeros((total,3 if compact else STRIDE,4),np.float32)
+    if compact:
+        phase_row,alpha_row,position_row=0,1,2
+    else:
+        records[:,0],records[:,1]=_reduction_constants(row)
+        records[:,8:18]=1.
+        records[:,19,:3]=1.
+        phase_row,alpha_row,position_row=2,18,20
+    resampled=_RESAMPLED_FIELDS+('rgb_endpoints',) if total else _RESAMPLED_FIELDS
+    result=_gather_primitives(layer,count,ids,resampled=resampled)
+    world=np.asarray(layer['world'])
+    widths,alphas=layer['widths'],layer['alphas']
+    rgb=layer.get('rgb_endpoints')
+    if projection is not None:
+        projection=np.asarray(projection)
+        clip_w=world@projection[3,:3]+projection[3,3]
+    for first in range(0,total,_BATCH_PRIMITIVES):
+        if checkpoint is not None:checkpoint()
+        end=min(first+_BATCH_PRIMITIVES,total)
+        batch=slice(first,end)
+        parent=ids[batch]
+        pos=np.arange(first,end)-starts[parent]
+        n=segments[parent]
+        # Match the old linspace operation order, with the final sample set to 1.
+        q=np.column_stack((pos,pos+1))*(1./n[:,None])
+        q[pos+1==n,1]=1.
+        phase=phases[parent,0,None]+q*(phases[parent,1]-phases[parent,0])[:,None]
+        positions=original[parent,0,None,:]+q[:,:,None]*delta[parent,None,:]
+        source_q=q
+        if projection is not None:
+            clip=clip_w[parent]
+            positive=np.all(clip>0,axis=1)
+            source_q=q.copy()
+            c=clip[positive]
+            fraction=q[positive]/c[:,1,None]
+            source_q[positive]=fraction/((1-q[positive])/c[:,0,None]+fraction)
+        points=world[parent,0,None,:]+source_q[:,:,None]*(world[parent,1]-world[parent,0])[:,None,:]
+        factors={'size':np.full(q.shape,size,np.float64),'alpha':np.ones_like(q)}
+        for kind,reduction,origin in reductions:
+            distance=np.linalg.norm(points-origin,axis=2)
+            start=reduction['reduction_start']
+            u=np.clip((distance-start)/(reduction['reduction_end']-start),0,1)
+            factors[kind]*=_curve(reduction['curve'],u)
+        result['widths'][batch]=(widths[parent,0,None]+q*(widths[parent,1]-widths[parent,0])[:,None])*factors['size']
+        result['alphas'][batch]=alphas[parent,0,None]+q*(alphas[parent,1]-alphas[parent,0])[:,None]
+        result['world'][batch]=points
+        records[batch,phase_row,:2]=phase
+        records[batch,phase_row,3]=lengths[parent]
+        records[batch,alpha_row,:2]=factors['alpha']
+        records[batch,position_row]=positions[:,:,:2].reshape(-1,4)
+        # The old brush added a zero xy offset, including for signed zeros.
+        positions[:,:,:2]+=0.
+        result['projected'][batch]=positions
+        if rgb is not None:
+            result['rgb_endpoints'][batch]=rgb[parent,0,None,:]+source_q[:,:,None]*(rgb[parent,1]-rgb[parent,0])[:,None,:]
+    return _finish_layer(result,row,records,count,compact=compact)
+
+
+def _gather_primitives(layer,count,ids,*,resampled=()):
+    result=layer.copy()
+    for key in PRIMITIVE_KEYS:
+        if key in layer:
+            value=np.asarray(layer[key])
+            if value.ndim<1 or len(value)!=count:raise ValueError('Brush primitive array length differs: '+key)
+            result[key]=(np.empty((len(ids),*value.shape[1:]),np.float32)
+                         if key in resampled else value[ids])
+    return result
+
+
+def _finish_layer(result,row,records,count,*,compact=False):
+    if compact:
+        result['brush_effect_layout']=_REDUCTION_LAYOUT
+    else:
+        result.pop('brush_effect_layout',None)
+    result['brush_effect_rows']=records
+    result['brush_effect_author']=row
+    if row['raster']['antialiasing'] is not None:result['coverage_profile']='round_capsule.v1';result['feather_px']=row['raster']['antialiasing']
+    if row['raster']['samples_per_axis'] is not None:result['samples_per_axis']=row['raster']['samples_per_axis']
+    return result,dict(input_primitives=count,output_primitives=len(records),shape=row['shape']['type'],
+        copies=row['stroke']['copies'],maps=[k for k,v in row['maps'].items() if v['enabled']],source_identity_retained=True)
+
+
+def _apply(geometry,layer,row,view,width,height,scale,projection=None,*,checkpoint=None,compact_reduction=False):
+    if _reduction_only(row):
+        return _apply_reduction(geometry,layer,row,view,projection,checkpoint,compact=compact_reduction)
     count=len(layer['projected']);s=row['stroke'];shape=row['shape'];cv=row['curves']
     records=[];origins=[];positions=[];worlds=[];widths=[];alphas=[];parents=[];fractions=[];rgb_rows=[]
-    surface_data=[[_map_coordinates(geometry,layer,i,row['maps'][key],width,height) for key in E.MAP_NAMES] for i in range(count)]
-    eye=np.linalg.inv(np.asarray(view,np.float64))[:3,3]
+    surface_data=[]
     for i in range(count):
+        if checkpoint is not None and i % 128 == 0:checkpoint()
+        surface_data.append([_map_coordinates(geometry,layer,i,row['maps'][key],width,height) for key in E.MAP_NAMES])
+    eye=np.linalg.inv(np.asarray(view,np.float64))[:3,3]
+    mesh_ids=layer.get('source_mesh_indices')
+    source_ids=layer.get('source_indices')
+    source_kinds=layer.get('source_kinds')
+    reduction_active=any(r['enabled'] for ch in row['reduction'].values() for r in ch.values())
+    size_map=row['maps']['size'];image=size_map['image']
+    image_max=max(image['pixels'][::4]) if size_map['enabled'] and image else None
+    for i in range(count):
+        if checkpoint is not None and i % 128 == 0:checkpoint()
         original=np.asarray(layer['projected'][i],np.float64);delta=original[1,:2]-original[0,:2];length=np.linalg.norm(delta)
         tangent=delta/length if length else np.array([1.,0.]);normal=np.array([-tangent[1],tangent[0]])
-        mesh_index=int(layer.get('source_mesh_indices',np.zeros(count,np.int32))[i])
+        mesh_index=0 if mesh_ids is None else int(mesh_ids[i])
         mesh=geometry.meshes[mesh_index] if 0<=mesh_index<len(geometry.meshes) else None
-        identity=str((getattr(mesh,'name',''),getattr(mesh,'instance_key',None)))+'|'+str(layer.get('source_indices',np.arange(count))[i])+'|'+str(layer.get('source_kinds',np.zeros(count,np.int32))[i])
+        identity=str((getattr(mesh,'name',''),getattr(mesh,'instance_key',None)))+'|'+str(i if source_ids is None else source_ids[i])+'|'+str(0 if source_kinds is None else source_kinds[i])
         identity=str(layer.get('actual_brush',''))+'|'+identity
         rand=lambda label:_random(identity,s['seed'],label)
         phases=_phase(layer,i)
         copies=max(1,min(64,s['copies']+round(rand('copies')*s['copy_random'])))
         if s['stroke_type'] in ('RAKE','RANDOM'):copies=max(3,copies)
-        reduction_active=any(r['enabled'] for ch in row['reduction'].values() for r in ch.values())
         segments=max(1,int(math.ceil(length/4))) if s['distortion_enabled'] or reduction_active else 1
         if s['distortion_enabled']:
             max_cycles=abs(s['distortion_cycles'])+abs(s['distortion_cycles_random'])
@@ -156,6 +412,7 @@ def _apply(geometry,layer,row,view,width,height,scale,projection=None):
             for lo,hi in spans:
                 samples=np.unique(np.concatenate(([lo],cuts[(cuts>lo)&(cuts<hi)],[hi])))
                 for q in np.column_stack((samples[:-1],samples[1:])):
+                    if checkpoint is not None and len(records) % 256 == 0:checkpoint()
                     phase=phases[0]+q*(phases[1]-phases[0]);xy=original[0]+q[:,None]*(original[1]-original[0]);original_xy=xy[:,:2].copy()
                     xy[:,:2]+=offset
                     # Only physical primitive ends that are complete chain
@@ -190,8 +447,7 @@ def _apply(geometry,layer,row,view,width,height,scale,projection=None):
                             factors*=_curve(red['curve'],u)
                     rec=np.zeros((STRIDE,4),np.float32)
                     rec[0]=(stretch,angle,shape['groove'],shape['groove_number'])
-                    size_map=row['maps']['size'];image=size_map['image']
-                    maxmap=(max(image['pixels'][::4]) if image else float(np.max(surface_data[i][1][1][:,0]))) if size_map['enabled'] else 1.
+                    maxmap=(image_max if image else float(np.max(surface_data[i][1][1][:,0]))) if size_map['enabled'] else 1.
                     bound=max(1.,1-size_map['amount']+size_map['amount']*maxmap) if size_map['enabled'] else 1.
                     rec[1]=(*row['raster']['pixel_aspect'],bound,('SIMPLE','NORMAL','MULTIPLE').index(shape['type']))
                     rec[2]=(*phase,0.,float(length))
@@ -204,25 +460,37 @@ def _apply(geometry,layer,row,view,width,height,scale,projection=None):
                     records.append(rec);positions.append(xy);worlds.append(world);widths.append((layer['widths'][i,0]+q*(layer['widths'][i,1]-layer['widths'][i,0]))*wf)
                     alphas.append(layer['alphas'][i,0]+q*(layer['alphas'][i,1]-layer['alphas'][i,0]));parents.append(i);fractions.append(q)
                     if 'rgb_endpoints' in layer:rgb_rows.append(layer['rgb_endpoints'][i,0]+source_q[:,None]*(layer['rgb_endpoints'][i,1]-layer['rgb_endpoints'][i,0]))
-                    if len(records)>1000000:raise ValueError('Authored brush primitive budget exceeded; no partial output')
-    result=layer.copy();ids=np.asarray(parents,np.int64)
-    for key in PRIMITIVE_KEYS:
-        if key in layer:
-            value=np.asarray(layer[key])
-            if value.ndim<1 or len(value)!=count:raise ValueError('Brush primitive array length differs: '+key)
-            result[key]=value[ids]
+                    if len(records)>_PRIMITIVE_BUDGET:raise ValueError('Authored brush primitive budget exceeded; no partial output')
+    result=_gather_primitives(layer,count,np.asarray(parents,np.int64))
     if rgb_rows:result['rgb_endpoints']=np.asarray(rgb_rows,np.float32)
     for key,values in [('projected',positions),('world',worlds),('widths',widths),('alphas',alphas)]:
         result[key]=np.asarray(values,np.float32).reshape((-1,2,3 if key in ('projected','world') else 1)) if key in ('projected','world') else np.asarray(values,np.float32).reshape((-1,2))
-    result['brush_effect_rows']=np.asarray(records,np.float32).reshape((-1,STRIDE,4))
-    result['brush_effect_author']=row
-    if row['raster']['antialiasing'] is not None:result['coverage_profile']='round_capsule.v1';result['feather_px']=row['raster']['antialiasing']
-    if row['raster']['samples_per_axis'] is not None:result['samples_per_axis']=row['raster']['samples_per_axis']
-    return result,dict(input_primitives=count,output_primitives=len(records),shape=shape['type'],copies=s['copies'],maps=[k for k,v in row['maps'].items() if v['enabled']],source_identity_retained=True)
+    return _finish_layer(result,row,np.asarray(records,np.float32).reshape((-1,STRIDE,4)),count)
 
 def pack(layer):
+    """Pack the original 21-row raster record for existing callers."""
+    records,pixels,_compact=_pack(layer,allow_compact=False)
+    return records,pixels
+
+
+def pack_for_raster(layer):
+    """Pack the layout understood by the current Blender line shader."""
+    return _pack(layer,allow_compact=True)
+
+
+def _pack(layer,*,allow_compact):
     row=layer.get('brush_effect_author')
-    if row is None:return np.zeros((1,4),np.float32),np.ones((1,4),np.float32)
+    if row is None:return np.zeros((1,4),np.float32),np.ones((1,4),np.float32),False
+    records=layer['brush_effect_rows']
+    layout=layer.get('brush_effect_layout')
+    compact=layout == _REDUCTION_LAYOUT
+    if layout is not None and not compact:raise ValueError('Unknown brush effect layout: '+str(layout))
+    if compact and (records.dtype != np.float32 or records.shape != (len(layer['projected']),3,4)
+                    or not _reduction_only(row)):
+        raise ValueError('Invalid compact reduction brush records')
+    if compact and not allow_compact:
+        records=_reduction_dense_rows(records,row)
+        compact=False
     header=np.zeros((HEADER,4),np.float32);pixels=[];offset=0
     for i,key in enumerate(E.MAP_NAMES):
         m=row['maps'][key];base=i*6
@@ -233,7 +501,10 @@ def pack(layer):
         header[base+3]=(math.radians(m['rotation']),('REPEAT','MIRROR','CLAMP','CLIP','MIRROR_ONCE').index(m['wrap_mode_u']),('REPEAT','MIRROR','CLAMP','CLIP','MIRROR_ONCE').index(m['wrap_mode_v']),0.)
         pixels.append(data);offset+=len(data)
     c=row['color'];header[30]=(float(c['mode']=='HSV'),c['red'],c['green'],c['blue']);header[31]=(c['hue'],c['saturation'],c['value'],0.)
-    return np.concatenate((header,layer['brush_effect_rows'].reshape(-1,4))),np.concatenate(pixels)
+    if compact:
+        # First map's two spare header texels hold layer-wide brush constants.
+        header[4],header[5]=_reduction_constants(row)
+    return np.concatenate((header,records.reshape(-1,4))),np.concatenate(pixels),compact
 
 def preview_fixture(points,author,*,width=256,height=128,line_width=12.,color=(.15,.15,.15)):
     """Preview uses the production author consumer and Renderer, never a proxy.

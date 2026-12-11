@@ -1,0 +1,171 @@
+{
+  "license": "GPL-3.0-or-later",
+  "files": [
+    {
+      "file": "geometry.py",
+      "sha256": "6fc8e223f05fc152b0711cab6ec5f4546a5432fcab205bf1f30498ede6d4bdf5",
+      "source": "Original project toon_image_backend/geometry.py",
+      "current_sha256": "2f0f1898aa7314867dc131c914942c7540daaaf8cb763a50cda0000d733ee0c9",
+      "modified": true,
+      "modification": "Explicit signed orthographic viewport depth policy and private compact source records. Reuse one triangle-facing and captured edge rank computation for viewport parent masks and source classification while preserving public dictionary-producing fields. Optional detached parent threshold categories and rank arrays retain the existing support and source record contracts. Read duplicate original edge IDs from the ordered sequence connectivity proof on a cache hit."
+    },
+    {
+      "file": "analytic_visibility.py",
+      "sha256": "11de83ef82c82328dc448944ac45b27c756dc7c7f13827a00cd20c3a6b816eb7",
+      "current_sha256": "554539b82c73f5cae329100b2be17143dfb06de7e30e9f875f65fb655d4061ad",
+      "modified": true,
+      "source": "Original project toon_image_backend/analytic_visibility.py",
+      "modification": "Certify event coverage by device batch, send only rejected rows to native merging, and compute outward triangle bounds in their destination buffer. Admit an optional compact index for validated affine perspective objects."
+    },
+    {
+      "file": "analytic_batches.py",
+      "sha256": "33ced3b6241cafa101cb335163bf2d51b2fccea56f4853fbdb9a54d68fac8d20",
+      "current_sha256": "065fd98b53189d26b8930a7dbcffe8832e8f4430cf4dc7c04ba4149f144279a8",
+      "modified": true,
+      "source": "Original project toon_image_backend/analytic_batches.py",
+      "modification": "Scope filtered GPU pair clipping to the synchronous render owner; replay unresolved pairs exactly in original order."
+    },
+    {
+      "file": "native_intervals.py",
+      "sha256": "58168c5633411e773a7507b093090fa52a3aa1cf493623f6940aa33bed6781ce",
+      "source": "Original project Windows x64 ABI bindings",
+      "current_sha256": "d447dc0a36ebaab6a2196c1f2275e5a72ffeea1b7e62cfd6c851c217fcd47784",
+      "modified": true,
+      "modification": "Binds optional visible domain certification and returns ordinary back intervals for uncertified rows."
+    },
+    {
+      "file": "native_intervals.cpp",
+      "sha256": "aa25ead0b44fc8481bbb1fb9417c65abd3fadffb4c0cb149110dc0ae48fb8c54",
+      "source": "Original project binary64 interval filters",
+      "current_sha256": "27655b41093e392ddf159ef1d0864884effe117c30e5bddb4f485192573e4839",
+      "modified": true,
+      "modification": "Adds the optional certify_visible_domains export for short affine back envelopes with certified endpoint ordering."
+    },
+    {
+      "file": "native_intervals_win_amd64.dll",
+      "sha256": "f0e630408e3c008830274edfd991f1c4ee476ebec275f26f66a20099c4542245",
+      "source": "native_intervals.cpp, built with MSVC x64 ABI 1",
+      "current_sha256": "57ed7ecb36b25766f053b58124964ab6b4505ba8eaa00adc07eb88cd6106c295",
+      "modified": true,
+      "modification": "MSVC x64 /fp:strict build of the shipped native_intervals.cpp, including optional visible domain certification."
+    },
+    {
+      "file": "visibility.py",
+      "sha256": "5aa2bc11a66397fd07f113a5ea46c405b8343914531b91b924da8c509cf55423",
+      "source": "Original project toon_image_backend/visibility.py",
+      "current_sha256": "5aa2bc11a66397fd07f113a5ea46c405b8343914531b91b924da8c509cf55423",
+      "modified": false
+    },
+    {
+      "file": "hidden_categories.py",
+      "sha256": "0b7b6e2283fd99f6c56aa4cc1a8cb5857163da2ddacb3ec457c85747427c6b89",
+      "current_sha256": "095fb09031c35c34ec8dcad72d7ee676628b0fe2d6fc121e79d3df1df31e2277",
+      "modified": true,
+      "source": "Original project toon_image_backend/hidden_categories.py",
+      "modification": "Defer publication of a compact fallback subset until each original source reaches its ordered sink. Preserve table validation on internally constructed rows and emit single-source hidden spans in order."
+    },
+    {
+      "file": "occlusion.py",
+      "sha256": "18b2b1b4173d2935ae9ca060b6a441f5dde2bd1784049bb83aca1e3c43ae51ab",
+      "source": "Original project toon_image_backend/occlusion.py",
+      "current_sha256": "92f783532d5292ea3b7ba49c87ca693aa63ae64cf122cef0f93b78580f7c99f7",
+      "modified": true,
+      "modification": "Accept internal compact records and reuse the immutable batch's finite-geometry certificate. Uncertified and legacy records use original source validation."
+    },
+    {
+      "file": "intervals.py",
+      "sha256": "2118281eed4818accb443604b821c0d048ba2a442b2867c4f82de46e24371272",
+      "source": "Original project toon_image_backend/intervals.py",
+      "current_sha256": "b8b04909438de02472af3d823c503adf535ed47653e10ca9b515588393c7f126",
+      "modified": true
+    },
+    {
+      "file": "contract.py",
+      "sha256": "71458f2a58ecd423a358ecf9901ed5fd8248e16009cef27db6b357d6b1737a69",
+      "source": "Original project toon_image_backend/contract.py",
+      "current_sha256": "71458f2a58ecd423a358ecf9901ed5fd8248e16009cef27db6b357d6b1737a69",
+      "modified": false
+    },
+    {
+      "file": "LICENSE",
+      "sha256": "0b383d5a63da644f628d99c33976ea6487ed89aaa59f0b3257992deac1171e6b",
+      "source": "Original project toon_image_backend/LICENSE",
+      "current_sha256": "0b383d5a63da644f628d99c33976ea6487ed89aaa59f0b3257992deac1171e6b",
+      "modified": false
+    },
+    {
+      "file": "native_grid.py",
+      "sha256": "cbb537935e983b45e0c4c093484eb04b6828f221443f5947dc60923054a58df0",
+      "source": "Original project projected-grid ABI bindings and scalar fallback",
+      "current_sha256": "f97aff26df249ec7e7bab47dc31a9bae62612519186c968fb95032799129fcfa",
+      "modified": true,
+      "modification": "Project detached source rows in bounded pages, with scalar replay at numerical and integer boundaries."
+    },
+    {
+      "file": "source_records.py",
+      "sha256": "56b7103f41b7a357b85ee564e9a4d392d90bc90673c1b89ae4f38a6a5cfa9f21",
+      "source": "Original project immutable projection columns and compact Object source records"
+    },
+    {
+      "file": "compact_projected.py",
+      "source": "Original project bindings and exact fallback for the affine perspective index",
+      "sha256": "da6a3ab52a264207b70a491576777d511486323751879ad4aa4586f84e6009ba",
+      "current_sha256": "da6a3ab52a264207b70a491576777d511486323751879ad4aa4586f84e6009ba",
+      "modified": false
+    },
+    {
+      "file": "compact_projected.cpp",
+      "source": "Original project binary64 projected-column and ordered CSR construction",
+      "sha256": "c97233899d3456c9d51fc8a2768abfd44eb52b61cea60979788b7a2124f49a58",
+      "current_sha256": "2303f80fe27a14f0055fd34bb63f625acd49d33c76b51fb4e487342547f938b3",
+      "modified": true
+    },
+    {
+      "file": "compact_projected.dll",
+      "source": "compact_projected.cpp, built with MSVC x64 ABI 1 and /fp:strict",
+      "sha256": "7850acf4bc4f429adaf430b9f464050c1e64bf256c4fabeee394aa5a7d306f15",
+      "current_sha256": "d251649d32b04c1e8c58804a998d7aa7e0d32d71ec82e5125235ac68e703e674",
+      "modified": true
+    },
+    {
+      "file": "source_support.py",
+      "source": "Original project single-pass source support reductions",
+      "sha256": "669115eb2dd2b400ddff484d5b30d801f22dfb7f3b671d73019b12ef4d7d7316",
+      "current_sha256": "669115eb2dd2b400ddff484d5b30d801f22dfb7f3b671d73019b12ef4d7d7316",
+      "modified": false
+    }
+  ],
+  "usage": "Original project Object/Outline interval kernels; base hashes above, local modifications listed separately",
+  "modifications": [
+    {
+      "file": "analytic_visibility.py",
+      "change": "Preserve original predicate defaults; propagate explicit projected_tangent_policy and clipped triangle identities; use bundled Windows x64 filters with exact replay for interval batches. Offer certified compact hidden coverage the original CSR batch and consume projected-grid queries in source order."
+    },
+    {
+      "file": "analytic_batches.py",
+      "change": "Exact rational replay for collapsed spatial intervals; adapter may explicitly select nonblocking only for exact projected determinant zero; nonzero near-degenerate inputs keep the original strict treatment. Replay all uncertified native pairs through the NumPy kernel in source order."
+    },
+    {
+      "file": "hidden_categories.py",
+      "change": "Explicit same-domain/clipped support identities, optional cover witness profile, and a Windows x64 compact H/O/L batch with scalar replay at unaccepted rows and the original cumulative witness budget."
+    },
+    {
+      "file": "native_intervals.cpp",
+      "change": "Optional ABI 1 exports certify compact_hidden output and query the existing projected-grid CSR with its bounded FIFO, closed bounds, and two-endpoint support exclusion."
+    },
+    {
+      "file": "native_grid.py",
+      "change": "Bind optional native rectangle queries, accept both plain and private compact records, preserve pair budgets and diagnostics in source order, and replay unprocessed suffixes with the scalar cache."
+    },
+    {
+      "file": "analytic_visibility.py",
+      "change": "Reuse the original indexed projection; emit the same outward bounds and ordered grid CSR. Keep the established projection path for unsupported inputs."
+    }
+  ],
+  "verification_20261105": {
+    "proof": "WITNESS-PROOF-V002-RESULT.json",
+    "render": "object-integration/RESULT.json",
+    "role": "role-integration/ROLE-DELIVERY.json",
+    "native_equivalence": false
+  }
+}

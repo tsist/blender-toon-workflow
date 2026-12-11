@@ -22,18 +22,23 @@ class UnresolvedVisibility(InputError):
 
 
 def _budget(value):
+    if type(value) is int and value > 0:
+        return value
     if isinstance(value, bool) or not isinstance(value, Integral) or value <= 0:
         raise InputError('max_pieces must be a positive integer')
     return int(value)
 
 
 def _float(value, label):
-    if isinstance(value, bool) or not isinstance(value, Real):
+    if type(value) is float:
+        result = value
+    elif isinstance(value, bool) or not isinstance(value, Real):
         raise InputError(label + ' must be a finite real number')
-    try:
-        result = float(value)
-    except (OverflowError, ValueError) as error:
-        raise InputError(label + ' cannot be represented as finite float64') from error
+    else:
+        try:
+            result = float(value)
+        except (OverflowError, ValueError) as error:
+            raise InputError(label + ' cannot be represented as finite float64') from error
     if not math.isfinite(result):
         raise InputError(label + ' must be finite')
     return result
@@ -88,6 +93,11 @@ def subtract_intervals(base, blocked, *, max_pieces=100000):
     limit = _budget(max_pieces)
     lo, hi = _interval(base, 'base')
     blocks = union_intervals(blocked, max_pieces=limit)
+    return _subtract_unioned(lo, hi, blocks, limit)
+
+
+def _subtract_unioned(lo, hi, blocks, limit):
+    """Subtract already validated disjoint, positive spans."""
     result = []
     cursor = lo
     for start, end in blocks:
@@ -109,22 +119,32 @@ def subtract_intervals(base, blocked, *, max_pieces=100000):
     return result
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _Source:
     index: int
     row: dict
     a: float
     b: float
-    aq: Fraction
-    bq: Fraction
     ambiguous: bool = False
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _Piece:
-    lo: Fraction
-    hi: Fraction
+    # A float bound is already an exact dyadic number. Fractions enter the
+    # envelope only at generated crossings; mixed comparisons are exact.
+    lo: float | Fraction
+    hi: float | Fraction
     source: _Source
+
+
+def _dyadic_difference(left, right):
+    """Return the exact difference numerator and binary denominator exponent."""
+    a, ad = left.as_integer_ratio()
+    b, bd = right.as_integer_ratio()
+    ae, be = ad.bit_length() - 1, bd.bit_length() - 1
+    if ae >= be:
+        return a - (b << (ae - be)), ae
+    return (a << (be - ae)) - b, be
 
 
 def _compare(left, right, parameter):
@@ -142,7 +162,16 @@ def _compare(left, right, parameter):
              + 32 * math.ulp(0.0))
     if math.isfinite(difference) and math.isfinite(error) and abs(difference) > error:
         return -1 if difference < 0 else 1
-    exact = left.aq - right.aq + (left.bq - right.bq) * parameter
+    an, ae = _dyadic_difference(left.a, right.a)
+    bn, be = _dyadic_difference(left.b, right.b)
+    if type(parameter) is float:
+        un, ud = parameter.as_integer_ratio()
+    else:
+        un, ud = parameter.numerator, parameter.denominator
+    # Both terms share a positive denominator. Only their integer sum's sign
+    # matters, so no intermediate rational needs reduction.
+    exponent = max(ae, be)
+    exact = ((an * ud) << (exponent - ae)) + ((bn * un) << (exponent - be))
     return (exact > 0) - (exact < 0)
 
 
@@ -172,15 +201,27 @@ def _overlap(result, lo, hi, left, right, limit):
         winner = min((left, right), key=lambda source: (source.row['id'], source.index))
         ambiguous = left.ambiguous or right.ambiguous or not _same_domain(left, right)
         if ambiguous:
-            winner = _Source(winner.index, winner.row, winner.a, winner.b, winner.aq, winner.bq, True)
+            winner = _Source(winner.index, winner.row, winner.a, winner.b, True)
         _append(result, lo, hi, winner, limit)
+        return
+    intercept = (left.a > right.a) - (left.a < right.a)
+    slope = (left.b > right.b) - (left.b < right.b)
+    # Over a one-sided parameter span, aligned signs certify the same winner
+    # without evaluating either endpoint. An isolated tie at zero is harmless.
+    if not slope or (intercept == slope and lo >= 0) or (intercept == -slope and hi <= 0):
+        _append(result, lo, hi, left if intercept < 0 else right, limit)
+        return
+    if not intercept and (lo >= 0 or hi <= 0):
+        sign = slope if lo >= 0 else -slope
+        _append(result, lo, hi, left if sign < 0 else right, limit)
         return
     low_sign, high_sign = _compare(left, right, lo), _compare(left, right, hi)
     if low_sign * high_sign < 0:
-        denominator = left.bq - right.bq
+        denominator, de = _dyadic_difference(left.b, right.b)
         if not denominator:
             raise UnresolvedVisibility('Affine crossing has no finite exact root')
-        root = (right.aq - left.aq) / denominator
+        numerator, ne = _dyadic_difference(right.a, left.a)
+        root = Fraction(numerator << max(0, de - ne), denominator << max(0, ne - de))
         if not lo < root < hi:
             raise UnresolvedVisibility('Affine crossing root is outside its exact overlap')
         first, second = (left, right) if low_sign < 0 else (right, left)
@@ -195,39 +236,44 @@ def _overlap(result, lo, hi, left, right, limit):
 
 
 def _merge(left, right, limit):
-    left, right = left.copy(), right.copy()
     result = []
     i = j = 0
+    left_cursor = right_cursor = None
     while i < len(left) and j < len(right):
         p, q = left[i], right[j]
-        if p.hi <= q.lo:
-            _append(result, p.lo, p.hi, p.source, limit)
+        p_lo = p.lo if left_cursor is None else left_cursor
+        q_lo = q.lo if right_cursor is None else right_cursor
+        if p.hi <= q_lo:
+            _append(result, p_lo, p.hi, p.source, limit)
             i += 1
+            left_cursor = None
             continue
-        if q.hi <= p.lo:
-            _append(result, q.lo, q.hi, q.source, limit)
+        if q.hi <= p_lo:
+            _append(result, q_lo, q.hi, q.source, limit)
             j += 1
+            right_cursor = None
             continue
-        lo, hi = max(p.lo, q.lo), min(p.hi, q.hi)
-        if p.lo < lo:
-            _append(result, p.lo, lo, p.source, limit)
-        if q.lo < lo:
-            _append(result, q.lo, lo, q.source, limit)
+        lo, hi = max(p_lo, q_lo), min(p.hi, q.hi)
+        if p_lo < lo:
+            _append(result, p_lo, lo, p.source, limit)
+        if q_lo < lo:
+            _append(result, q_lo, lo, q.source, limit)
         _overlap(result, lo, hi, p.source, q.source, limit)
         if p.hi == hi:
             i += 1
+            left_cursor = None
         else:
-            p = _Piece(hi, p.hi, p.source)
-            left[i] = p
+            left_cursor = hi
         if q.hi == hi:
             j += 1
+            right_cursor = None
         else:
-            q = _Piece(hi, q.hi, q.source)
-            right[j] = q
-    for p in left[i:]:
-        _append(result, p.lo, p.hi, p.source, limit)
-    for q in right[j:]:
-        _append(result, q.lo, q.hi, q.source, limit)
+            right_cursor = hi
+    for pieces, first, cursor in ((left, i, left_cursor), (right, j, right_cursor)):
+        for index in range(first, len(pieces)):
+            piece = pieces[index]
+            _append(result, piece.lo if cursor is None else cursor, piece.hi, piece.source, limit)
+            cursor = None
     return result
 
 
@@ -254,8 +300,9 @@ def _exact_envelope(segments, limit):
         row.update(lo=lo, hi=hi, a=a, b=b, id=int(row['id']))
         if lo == hi:
             continue
-        source = _Source(index, row, a, b, Fraction.from_float(a), Fraction.from_float(b))
-        pieces.append(_Piece(Fraction.from_float(lo), Fraction.from_float(hi), source))
+        source = _Source(index, row, a, b)
+        # The old Fraction endpoints canonicalized signed zero at this boundary.
+        pieces.append(_Piece(lo if lo != 0. else 0., hi if hi != 0. else 0., source))
     return _divide(pieces, limit)
 
 

@@ -7,9 +7,7 @@ one pixel. Capsule endpoints are an autonomous distance approximation, not an
 exact two-dimensional area integral or a commercial Pencil coverage claim.
 """
 import math
-import types
-import inspect
-import textwrap
+import numpy as np
 
 PROFILE = 'pixel_box.v1'
 _BACKEND_PROFILES = ('round_capsule.v1', 'extent_falloff.v1')
@@ -70,6 +68,37 @@ def validate_dashes(plan, group_ids, patterns):
         raise ValueError('Pixel box interval caps do not yet support dashed brush endpoints')
 
 
+_DEFAULT_NUMPY_ERRORS = dict(divide='warn', over='warn', under='ignore', invalid='warn')
+
+
+def _run_endpoints(order, edge_ids, lo, hi, epsilon):
+    """Return each ordered piece's outer source interval endpoints."""
+    edge = edge_ids[order]
+    ordered_lo, ordered_hi, tolerance = lo[order], hi[order], epsilon[order]
+    starts = np.ones(len(order),bool)
+    starts[1:] = edge[1:] != edge[:-1]
+    edge_starts = np.flatnonzero(starts)
+    limit = int(np.diff(edge_starts,append=len(order)).max())
+    prefix_end = np.arange(len(order),dtype=np.intp)
+    stride = 1
+    while stride < limit:
+        earlier, present = prefix_end[:-stride],prefix_end[stride:]
+        same_edge = edge[stride:] == edge[:-stride]
+        # An equal endpoint keeps the first contributing primitive, exactly
+        # as the scalar loop's strict "hi > run_hi" comparison.
+        take_earlier = same_edge & (ordered_hi[earlier] >= ordered_hi[present])
+        prefix_end[stride:] = np.where(take_earlier,earlier,present)
+        stride *= 2
+    previous = prefix_end[:-1]
+    starts[1:] |= (ordered_lo[1:] > ordered_hi[previous] + np.maximum(tolerance[1:],tolerance[previous]))
+    run_starts = np.flatnonzero(starts)
+    run_stops = np.r_[run_starts[1:]-1,len(order)-1]
+    ranks = np.cumsum(starts)-1
+    # A positive gap starts above the entire preceding prefix. Thus no
+    # earlier run can contribute the maximum endpoint of a new run.
+    return order[run_starts[ranks]],order[prefix_end[run_stops[ranks]]]
+
+
 def interval_layers(geometry, layers):
     """Mark artificial Object/Outline cut ends without modifying source rows.
 
@@ -81,7 +110,6 @@ def interval_layers(geometry, layers):
     This is continuous coverage, not a short-line or pixel-length rejection.
     Named paint, source alpha, width and category arrays are never rewritten.
     """
-    import numpy as np
     result=[]
     for layer in layers:
         count=len(layer['world'])
@@ -120,6 +148,14 @@ def interval_layers(geometry, layers):
                             or np.any(epsilon>=.5) or np.any(lo < -epsilon) or np.any(hi > 1.+epsilon)):
                         raise ValueError('Pixel interval source coordinates are nonfinite, out of range or numerically unresolved')
                     order=np.lexsort((lo,edge_ids))
+                    if len(order)>=128 and np.geterr()==_DEFAULT_NUMPY_ERRORS:
+                        start,end=_run_endpoints(order,edge_ids,lo,hi,epsilon)
+                        rows=selected[order]
+                        bounds[rows,:2]=first[start]
+                        bounds[rows,2:]=last[end]
+                        clips[rows,0]=np.abs(lo[start])>epsilon[start]
+                        clips[rows,1]=np.abs(hi[end]-1.)>epsilon[end]
+                        continue
                     members=[];edge=None;run_lo=run_hi=0.;start=end=0
                     def flush():
                         if not members:return
@@ -139,76 +175,37 @@ def interval_layers(geometry, layers):
 
 
 def renderer_class(base):
-    """Privately compose the existing Renderer, including managed eye shaders.
-
-    Function globals are copied per owner. No backend function, enum, shader
-    factory or module global is patched. Legacy profiles retain their branches.
-    """
-    native_init, native_render = base.__init__, base.render_steps
-    init_globals, render_globals = dict(native_init.__globals__), dict(native_render.__globals__)
-    if tuple(render_globals['PROFILES']) != _BACKEND_PROFILES:
+    """Attach the box profile and two interval columns to the shared stroke shader."""
+    if tuple(base.coverage_profiles) != _BACKEND_PROFILES:
         raise ValueError('Pixel coverage needs review for this backend profile inventory')
-    original_shader = init_globals['_shader']
-    original_options = render_globals['coverage_options']
-    original_batch = render_globals['_line_batch']
-    injected = [0]
 
-    def shader(*args, **kwargs):
-        args = list(args)
-        if len(args) >= 4 and isinstance(args[3], str) and _MARKER in args[3]:
-            if args[3].count(_MARKER) != 1:
+    class PixelRenderer(base):
+        coverage_profiles = (*base.coverage_profiles, PROFILE)
+        line_fields = (*base.line_fields, ('VEC2', 'intervalClip'), ('VEC4', 'intervalBounds'))
+
+        def build_line_shader(self, inputs, constants, vertex, fragment, interface, samplers, **options):
+            if fragment.count(_MARKER) != 1:
                 raise ValueError('Unexpected line shader footprint marker count')
-            args[3] = args[3].replace(_MARKER, _REPLACEMENT, 1)
-            args[0]=list(args[0])+[('VEC2','source_interval_clip'),('VEC4','source_interval_bounds')]
-            vertex_marker='preclassifiedFlag=source_preclassified;'
-            if args[2].count(vertex_marker)!=1:
-                raise ValueError('Unexpected pixel interval vertex seam')
-            args[2]=args[2].replace(vertex_marker,vertex_marker+'intervalClip=source_interval_clip;intervalBounds=source_interval_bounds;',1)
-            if len(args)>4:
-                args[4]=list(args[4])+[('VEC2','intervalClip'),('VEC4','intervalBounds')]
-            else:
-                kwargs['interface']=list(kwargs['interface'])+[('VEC2','intervalClip'),('VEC4','intervalBounds')]
-            injected[0] += 1
-        return original_shader(*args, **kwargs)
+            fragment = fragment.replace(_MARKER, _REPLACEMENT, 1)
+            shader = super().build_line_shader(inputs, constants, vertex, fragment, interface, samplers, **options)
+            self._toon_pixel_profile = PROFILE
+            return shader
 
-    def options(layer):
-        if layer.get('coverage_profile') != PROFILE:
-            return original_options(layer)
-        return dict(coverage_profile=PROFILE, feather_px=footprint(layer.get('feather_px', 1.0)))
+        def layer_coverage(self, layer):
+            if layer.get('coverage_profile') == PROFILE:
+                return dict(coverage_profile=PROFILE, feather_px=footprint(layer.get('feather_px', 1.0)))
+            return super().layer_coverage(layer)
 
-    init_globals['_shader'] = shader
-    render_globals['coverage_options'] = options
-    render_globals['PROFILES'] = (*_BACKEND_PROFILES, PROFILE)
-    render_globals['_toon_interval_layers'] = interval_layers
+        def prepare_line_layers(self, geometry, layers):
+            return interval_layers(geometry, super().prepare_line_layers(geometry, layers))
 
-    def line_batch(shader, layer, alpha_ids, matrix, first, end):
-        import numpy as np
-        namespace=dict(original_batch.__globals__)
-        native_batch=namespace['batch_for_shader']
-        def batch(real_shader, primitive, attributes):
-            attributes=dict(attributes,source_interval_clip=np.repeat(layer['_toon_interval_clip'][first:end],6,axis=0),
-                source_interval_bounds=np.repeat(layer['_toon_interval_bounds'][first:end],6,axis=0))
-            return native_batch(real_shader,primitive,attributes)
-        namespace['batch_for_shader']=batch
-        function=types.FunctionType(original_batch.__code__,namespace,original_batch.__name__,
-            original_batch.__defaults__,original_batch.__closure__)
-        return function(shader,layer,alpha_ids,matrix,first,end)
+        def extra_columns(self, layer, first, end):
+            return (*super().extra_columns(layer, first, end),
+                    layer['_toon_interval_clip'][first:end], layer['_toon_interval_bounds'][first:end])
 
-    render_globals['_line_batch']=line_batch
-    initialize = types.FunctionType(native_init.__code__, init_globals, native_init.__name__,
-                                    native_init.__defaults__, native_init.__closure__)
-    initialize.__kwdefaults__ = native_init.__kwdefaults__
-    source=textwrap.dedent(inspect.getsource(native_render))
-    seam='checked=[(layer,dict(**coverage_options(layer),**sampling_options(layer))) for layer in layers]'
-    if source.count(seam)!=1:
-        raise ValueError('Pixel interval layer seam changed; adapter needs review')
-    source=source.replace(seam,'layers=_toon_interval_layers(geometry,layers)\n    '+seam,1)
-    exec(compile(source,'<trusted-toon-pixel-renderer>','exec'),render_globals)
-    render=render_globals[native_render.__name__]
-    return type('ToonPixelBoxRenderer', (base,), dict(__init__=initialize, render_steps=render,
-        _toon_pixel_injected=injected, _toon_pixel_profile=PROFILE))
+    return PixelRenderer
 
 
 def verify_renderer(renderer):
-    if getattr(renderer, '_toon_pixel_injected', None) != [1]:
-        raise ValueError('Expected exactly one private pixel coverage shader injection')
+    if getattr(renderer, '_toon_pixel_profile', None) != PROFILE:
+        raise ValueError('Missing pixel coverage shader in the joint renderer')

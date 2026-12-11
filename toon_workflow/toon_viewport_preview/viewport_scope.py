@@ -71,6 +71,9 @@ def set_enabled(screen,area,space,value):
         row=rows.add();row.name=uuid.uuid4().hex
         _map(screen)[_key(area,space)]=row.name
     row.saved_area_index=ai;row.saved_space_index=si;row.enabled=value
+    if not value:
+        from .addon import _retire_view_states
+        _retire_view_states(area=area.as_pointer())
     area.tag_redraw()
     return row
 

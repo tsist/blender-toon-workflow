@@ -6,6 +6,7 @@ from .style import map_triangle_points,size_scale,_validate_mapping,_number,_boo
 from .coverage import options as coverage_options
 from .sampling import options as sampling_options
 from . import map_amount_controls as map_amount
+from .intersection_ownership import support_context as _support_context
 
 def _plan(plan):
     if 'viewport_intersection_plan' in plan:return plan['viewport_intersection_plan']
@@ -98,14 +99,18 @@ def _weights(points,triangle):
     weights=np.clip(weights,0,1);weights/=weights.sum(axis=2)[:,:,None]
     return weights,violation
 
-def intersection_parameters(edges,lengths,*,with_arc=False,arc_lengths=None):
+def _support_weights(context, data, indices, sides, segments):
+    return _weights(segments, data['triangles'][data['pair'][indices, sides]])
+
+
+def intersection_parameters(edges,lengths,*,with_arc=False,arc_lengths=None,checkpoint=None):
     """Coincident topology-edge instances share phase; every source/support is retained."""
     from .strokes import chain_parameters
     canonical=np.sort(edges,axis=1)
     unique,first,inverse=np.unique(canonical,axis=0,return_index=True,return_inverse=True)
     if with_arc:cp,chains,arc=chain_parameters(unique,lengths[first],with_arc=True,
-        arc_lengths=None if arc_lengths is None else arc_lengths[first])
-    else:cp,chains=chain_parameters(unique,lengths[first])
+        arc_lengths=None if arc_lengths is None else arc_lengths[first],checkpoint=checkpoint)
+    else:cp,chains=chain_parameters(unique,lengths[first],checkpoint=checkpoint)
     values=cp[inverse].copy()
     reverse=edges[:,0]!=canonical[:,0]
     values[reverse]=values[reverse,::-1]
@@ -115,6 +120,21 @@ def intersection_parameters(edges,lengths,*,with_arc=False,arc_lengths=None):
     return values,chains,len(edges)-len(unique)
 
 
+def _chain_diagnostics(edges, checkpoint):
+    from .strokes import _degree_two_chain_count
+
+    unique = np.unique(np.sort(edges, axis=1), axis=0)
+    return _degree_two_chain_count(unique, checkpoint), len(edges) - len(unique)
+
+
+def _legacy_chords(segments, projection, width, height):
+    clip = np.concatenate((segments, np.ones((*segments.shape[:2], 1))), axis=2) @ np.asarray(projection, np.float64).T
+    valid = clip[:, :, 3] != 0
+    xy = np.divide(clip[:, :, :2], clip[:, :, 3, None], out=np.zeros_like(clip[:, :, :2]), where=valid[:, :, None])
+    lengths = np.linalg.norm((xy[:, 1] - xy[:, 0]) * np.array([width, height]) * .5, axis=1)
+    return clip, lengths
+
+
 def add_layers(*args,**kwargs):
     steps=add_layers_steps(*args,**kwargs)
     while True:
@@ -122,17 +142,21 @@ def add_layers(*args,**kwargs):
         except StopIteration as done:return done.value
 
 
-def add_layers_steps(geometry,plan,view,projection,perspective,width,height,scale,settings,buckets,*,allow_capture=True,include_provenance=False,chain_phase=None,map_amounts=None,dash_patterns=None,dash_budget=None,_ownership_channel=None):
+def add_layers_steps(geometry,plan,view,projection,perspective,width,height,scale,settings,buckets,*,allow_capture=True,include_provenance=False,chain_phase=None,map_amounts=None,dash_patterns=None,dash_budget=None,_ownership_channel=None,checkpoint=None,_effects=None,_compiled=None,_support_cache=None):
     from .strokes import _styled_segments_steps,chain_parameters,_layer_provenance,_dash_for,_dash_metric_lengths,_admit_dash_layer
     if dash_budget is None:dash_budget=dict(sources=0,intervals=0,styled=0)
-    compiled=_plan(plan)
+    compiled=_plan(plan) if _compiled is None else _compiled
     if compiled is None:return dict(enabled=False,reason='no intersection request')
     if compiled.get('channel_ownership') and _ownership_channel is None:
+        if _support_cache is None:
+            _support_cache = {}
         reports=[]
         for channel in ('VISIBLE','HIDDEN'):
             reports.append((yield from add_layers_steps(geometry,plan,view,projection,perspective,width,height,scale,settings,buckets,
                 allow_capture=allow_capture,include_provenance=include_provenance,chain_phase=chain_phase,map_amounts=map_amounts,
-                dash_patterns=dash_patterns,dash_budget=dash_budget,_ownership_channel=channel)))
+                dash_patterns=dash_patterns,dash_budget=dash_budget,_ownership_channel=channel,checkpoint=checkpoint,
+                _effects=_effects,_compiled=compiled if _effects is not None else None,
+                _support_cache=_support_cache)))
         result=dict(reports[0]);result['rows']=[r for report in reports for r in report.get('rows',[])];result['channel_ownership']=True
         return result
     if _ownership_channel is not None:
@@ -156,51 +180,27 @@ def add_layers_steps(geometry,plan,view,projection,perspective,width,height,scal
         support_policy=compiled['policy'],native_equivalent=False,attribute_weight_violation=0.)
     n=len(data['world'])
     if not n:return result
-    inv=np.linalg.inv(np.asarray(view,np.float64))
-    tris=data['triangles'][data['pair']]
-    normals=np.cross(tris[:,:,1]-tris[:,:,0],tris[:,:,2]-tris[:,:,0])
-    norms=np.linalg.norm(normals,axis=2)
-    normals=np.divide(normals,norms[:,:,None],out=np.zeros_like(normals),where=norms[:,:,None]>0)
-    toward=inv[:3,3]-tris.mean(axis=2) if perspective else np.broadcast_to(inv[:3,2],normals.shape)
-    if perspective:toward/=np.linalg.norm(toward,axis=2)[:,:,None]
-    facing=np.einsum('nsi,nsi->ns',normals,toward)
-    owner=np.full(n,-1,np.int32);side=np.zeros(n,np.int8)
-    from .line_functions import intersection_eligible
-    refs=data['references'];eligible=intersection_eligible(data,geometry.meshes,compiled.get('disabled_materials',[]))
-    if _ownership_channel is None and not compiled['self_intersection']:eligible&=refs[:,0,0]!=refs[:,1,0]
-    controls={g.name:g for g in settings.groups}
+    context = _support_context(_support_cache, data, geometry.meshes, view, perspective,
+                               (lambda: None) if checkpoint is None else checkpoint)
+    owner, side = context.owners(compiled, (_ownership_channel,),
+                                 (lambda: None) if checkpoint is None else checkpoint,
+                                 strict_channel=True)[_ownership_channel]
+    refs = data['references']
+    controls = {group.name: group for group in settings.groups}
     for gi,g in enumerate(compiled['groups']):
-        matches=np.zeros((n,2),bool)
-        for mi,m in enumerate(geometry.meshes):
-            for s in (0,1):
-                ids=np.flatnonzero(refs[:,s,0]==mi)
-                local=refs[ids,s,1]
-                from .selector_bindings import face_membership
-                whole,faces=face_membership(m.name,m.face_material_names,g,getattr(m,'selector_meta',None))
-                match=faces[m.triangle_polygons[local]]
-                if whole:match[:]=True
-                matches[ids,s]=match
-        group_eligible=eligible
-        if _ownership_channel is not None and not g['self_channels'][_ownership_channel]:group_eligible=eligible&(refs[:,0,0]!=refs[:,1,0])
-        keep=(owner<0)&group_eligible&matches.any(axis=1)
-        if compiled['policy']=='priority_front_side.v1':
-            prefer1=~matches[:,0]|(matches[:,1]&(facing[:,1]>0)&~(facing[:,0]>0))
-        else:
-            prefer1=~matches[:,0]|(matches[:,1]&(abs(facing[:,1])<abs(facing[:,0])))
-        owner[keep]=gi;side[keep&prefer1]=1
-    for gi,g in enumerate(compiled['groups']):
+        if checkpoint is not None:checkpoint()
         control=controls.get(g['id'])
         if control is not None and not control.enabled:continue
-        ids=np.flatnonzero(owner==gi)
+        ids, selected_sides = context.source_rows(owner, side, gi)
         if not len(ids):continue
         segments=data['world'][ids]
-        selected=refs[ids,side[ids]]
-        weights,violation=_weights(segments,tris[ids,side[ids]])
+        selected=refs[ids,selected_sides]
+        weights,violation=_support_weights(context,data,ids,selected_sides,segments)
         result['attribute_weight_violation']=max(result['attribute_weight_violation'],violation)
         if 'channels' in g:
             rows=yield from _channel_layers_steps(geometry,plan,g,ids,segments,selected,weights,data,
                 projection,width,height,scale,settings,control,buckets,compiled['coverage'],
-                include_provenance,chain_phase,map_amounts,dash_patterns,dash_budget)
+                include_provenance,chain_phase,map_amounts,dash_patterns,dash_budget,checkpoint,_effects=_effects)
             result['rows'].extend(rows)
             continue
         wm=np.ones((len(ids),2));am=wm.copy()
@@ -208,9 +208,10 @@ def add_layers_steps(geometry,plan,view,projection,perspective,width,height,scal
         amount=map_amount.factor(map_amounts,amount_aliases.get(g['id']))
         sample_brush=map_amount.consumer_brush(brush,amount)
         from . import brush_effects
-        effect=brush_effects.records(plan['raw']).get(g['actual_brush'])
+        effect=(_effects if _effects is not None else brush_effects.records(plan['raw'])).get(g['actual_brush'])
         line_padding=plan.get('line_options',{}).get('off_screen_distance') or 0.
-        sample_brush=dict(sample_brush,_projection_padding=max(line_padding,
+        sample_brush=dict(sample_brush,_source_alpha_curves=plan.get('_source_alpha_curves'),
+            _projection_padding=max(line_padding,
             effect['raster']['off_screen_distance'] if effect else 0.)*scale)
         dash_pattern=_dash_for(dash_patterns,amount_aliases.get(g['id']),scale)
         for mi,m in enumerate(geometry.meshes):
@@ -221,14 +222,18 @@ def add_layers_steps(geometry,plan,view,projection,perspective,width,height,scal
                 factors=map_triangle_points(brush[name],m.layers,m.triangles[local],
                     m.triangle_loops[local],weights[pick])
                 target[pick]=map_amount.mix(factors,amount) if name=='width_map' else factors
-        clip=np.concatenate((segments,np.ones((*segments.shape[:2],1))),axis=2)@np.asarray(projection,np.float64).T
-        valid=clip[:,:,3]!=0
-        xy=np.divide(clip[:,:,:2],clip[:,:,3,None],out=np.zeros_like(clip[:,:,:2]),where=valid[:,:,None])
-        lengths=np.linalg.norm((xy[:,1]-xy[:,0])*np.array([width,height])*.5,axis=1)
-        dash_arc=None
-        if dash_pattern is None:cp,chains,duplicate_instances=intersection_parameters(data['edges'][ids],lengths)
-        else:cp,chains,duplicate_instances,dash_arc=intersection_parameters(data['edges'][ids],lengths,with_arc=True,
-            arc_lengths=_dash_metric_lengths(clip,width,height))
+        policy_on = chain_phase is not None and g['actual_brush'] in chain_phase.get('intersection_enabled_actuals', ())
+        dash_arc = None
+        edges = data['edges'][ids]
+        if policy_on and dash_pattern is None:
+            chains, duplicate_instances = _chain_diagnostics(edges, checkpoint)
+        else:
+            clip, lengths = _legacy_chords(segments, projection, width, height)
+            if dash_pattern is None:
+                cp, chains, duplicate_instances = intersection_parameters(edges, lengths, checkpoint=checkpoint)
+            else:
+                cp, chains, duplicate_instances, dash_arc = intersection_parameters(
+                    edges, lengths, with_arc=True, arc_lengths=_dash_metric_lengths(clip, width, height), checkpoint=checkpoint)
         bound=g['control'];units=plan['units']
         reference=plan['raw']['inputs']
         current_units=size_scale(bound['size_mode'],round(width/scale),round(height/scale),units,bound['initial_scale_ex'])
@@ -242,9 +247,9 @@ def add_layers_steps(geometry,plan,view,projection,perspective,width,height,scal
             provenance=dict(source_indices=ids.astype(np.int64),
                 source_mesh_indices=np.full(len(ids),-1,np.int32),
                 source_kinds=np.full(len(ids),5,np.int8),category_bits=np.full(len(ids),4,np.uint16))
-        if chain_phase is None or g['actual_brush'] not in chain_phase.get('intersection_enabled_actuals',()):
+        if not policy_on:
             fragments=yield from _styled_segments_steps(segments,cp,wm,am,sample_brush,px,alpha,data['supports'][ids],projection,width,height,provenance=provenance,
-                dash_pattern=dash_pattern,dash_arc=dash_arc,dash_budget=dash_budget)
+                dash_pattern=dash_pattern,dash_arc=dash_arc,dash_budget=dash_budget,_native_routed=plan.get("_native_routed"))
             for channel,enabled in (('VISIBLE',g['visible_enabled']),('HIDDEN',g['hidden_enabled'])):
                 if not enabled or settings.visibility not in (channel,'BOTH'):continue
                 _admit_dash_layer(fragments,dash_pattern,dash_budget)
@@ -275,7 +280,7 @@ def add_layers_steps(geometry,plan,view,projection,perspective,width,height,scal
                     arcs=np.asarray([arc_lookup[key] for key in keys],np.float64)[active]
                 fragments=yield from _styled_segments_steps(segments[active],parameters[active],wm[active],am[active],
                     sample_brush,px,alpha,data['supports'][ids][active],projection,width,height,provenance=source_tags,
-                    dash_pattern=dash_pattern,dash_arc=arcs,dash_budget=dash_budget)
+                    dash_pattern=dash_pattern,dash_arc=arcs,dash_budget=dash_budget,_native_routed=plan.get("_native_routed"))
                 _admit_dash_layer(fragments,dash_pattern,dash_budget)
                 key=(g['priority'],g['id'],g['actual_brush'],channel)
                 layer=dict(**fragments,**compiled['coverage'],color=brush['color'],visibility=channel)
@@ -291,27 +296,27 @@ def add_layers_steps(geometry,plan,view,projection,perspective,width,height,scal
 
 def _channel_layers_steps(geometry,plan,group,ids,segments,selected,weights,data,projection,width,height,
                          scale,settings,control,buckets,coverage,include_provenance,chain_phase,
-                         map_amounts,dash_patterns,dash_budget):
+                         map_amounts,dash_patterns,dash_budget,checkpoint=None,*,_effects=None):
     """New explicit channels share the original geometry and style kernels."""
     from . import ix_sources
     from .strokes import _styled_segments_steps,_layer_provenance,_dash_for,_dash_metric_lengths,_admit_dash_layer
-    clip=np.concatenate((segments,np.ones((*segments.shape[:2],1))),axis=2)@np.asarray(projection,np.float64).T
-    valid=clip[:,:,3]!=0
-    xy=np.divide(clip[:,:,:2],clip[:,:,3,None],out=np.zeros_like(clip[:,:,:2]),where=valid[:,:,None])
-    lengths=np.linalg.norm((xy[:,1]-xy[:,0])*np.array([width,height])*.5,axis=1)
+    legacy_chords = None
+    edges = data['edges'][ids]
     bound=group['control'];reference=plan['raw']['inputs']
     current_units=size_scale(bound['size_mode'],round(width/scale),round(height/scale),plan['units'],bound['initial_scale_ex'])
     reference_units=size_scale(bound['size_mode'],reference['width'],reference['height'],plan['units'],bound['initial_scale_ex'])
     if reference_units<=0:raise ValueError('Positive intersection reference size required')
     rows=[]
     for channel,enabled,actual,brush in ix_sources.channel_rows(group):
+        if checkpoint is not None:checkpoint()
         if not enabled or settings.visibility not in (channel,'BOTH'):continue
         amount=map_amount.factor(map_amounts,actual)
         sample_brush=map_amount.consumer_brush(brush,amount)
         from . import brush_effects
-        effect=brush_effects.records(plan['raw']).get(actual)
+        effect=(_effects if _effects is not None else brush_effects.records(plan['raw'])).get(actual)
         line_padding=plan.get('line_options',{}).get('off_screen_distance') or 0.
-        sample_brush=dict(sample_brush,_projection_padding=max(line_padding,
+        sample_brush=dict(sample_brush,_source_alpha_curves=plan.get('_source_alpha_curves'),
+            _projection_padding=max(line_padding,
             effect['raster']['off_screen_distance'] if effect else 0.)*scale)
         pattern=_dash_for(dash_patterns,actual,scale)
         wm=np.ones((len(ids),2));am=wm.copy()
@@ -322,17 +327,25 @@ def _channel_layers_steps(geometry,plan,group,ids,segments,selected,weights,data
                 if name=='width_map' and amount==0:continue
                 values=map_triangle_points(brush[name],mesh.layers,mesh.triangles[local],mesh.triangle_loops[local],weights[pick])
                 target[pick]=map_amount.mix(values,amount) if name=='width_map' else values
-        arc=None
-        if pattern is None:cp,chains,duplicates=intersection_parameters(data['edges'][ids],lengths)
-        else:cp,chains,duplicates,arc=intersection_parameters(data['edges'][ids],lengths,with_arc=True,
-            arc_lengths=_dash_metric_lengths(clip,width,height))
+        policy_on = chain_phase is not None and actual in chain_phase.get('intersection_enabled_actuals', ())
+        arc = None
+        if policy_on and pattern is None:
+            chains, duplicates = _chain_diagnostics(edges, checkpoint)
+        else:
+            if legacy_chords is None:
+                legacy_chords = _legacy_chords(segments, projection, width, height)
+            clip, lengths = legacy_chords
+            if pattern is None:
+                cp, chains, duplicates = intersection_parameters(edges, lengths, checkpoint=checkpoint)
+            else:
+                cp, chains, duplicates, arc = intersection_parameters(
+                    edges, lengths, with_arc=True, arc_lengths=_dash_metric_lengths(clip, width, height), checkpoint=checkpoint)
         px=brush['width_px']*current_units/reference_units*scale*settings.width_multiplier
         alpha=settings.opacity*brush['blend_amount']
         if control is not None:px*=control.width_scale;alpha*=control.opacity
         provenance=None
         if include_provenance:provenance=dict(source_indices=ids.astype(np.int64),source_mesh_indices=np.full(len(ids),-1,np.int32),
             source_kinds=np.full(len(ids),5,np.int8),category_bits=np.full(len(ids),4,np.uint16))
-        policy_on=chain_phase is not None and actual in chain_phase.get('intersection_enabled_actuals',())
         active=np.ones(len(ids),bool)
         if policy_on:
             keys=[(group['id'],actual,channel,int(index)) for index in ids]
@@ -349,7 +362,7 @@ def _channel_layers_steps(geometry,plan,group,ids,segments,selected,weights,data
         tags=None if provenance is None else {name:values[active] for name,values in provenance.items()}
         fragments=yield from _styled_segments_steps(segments[active],cp[active],wm[active],am[active],sample_brush,px,alpha,
             data['supports'][ids][active],projection,width,height,provenance=tags,dash_pattern=pattern,
-            dash_arc=None if arc is None else arc[active],dash_budget=dash_budget)
+            dash_arc=None if arc is None else arc[active],dash_budget=dash_budget,_native_routed=plan.get("_native_routed"))
         _admit_dash_layer(fragments,pattern,dash_budget)
         layer=dict(**fragments,**coverage,color=brush['color'],visibility=channel)
         if include_provenance:layer.update(_layer_provenance(group['id'],actual,group['priority'],control))

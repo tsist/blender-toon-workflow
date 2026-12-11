@@ -26,13 +26,19 @@ def _instance_key(instance, source_name):
             persistent_id, bool(instance.is_instance), source_name)
 
 
-def capture(depsgraph):
+def capture(depsgraph, *, connectivity_cache=None):
     """Synchronously capture every shown RENDER mesh instance as a ``Mesh``."""
     if depsgraph.mode != 'RENDER':
         raise ValueError('Render geometry capture requires a RENDER depsgraph')
 
     result = Geometry.__new__(Geometry)
     result.evaluation = 'RENDER'
+    refit_cache = getattr(connectivity_cache, 'visibility_refit_cache', None)
+    if refit_cache is not None:
+        result.visibility_refit_cache = refit_cache
+    incidence_cache = getattr(connectivity_cache, 'object_incidence_cache', None)
+    if incidence_cache is not None:
+        result.object_incidence_cache = incidence_cache
     result.meshes = []
     result.names = []
     result.capture_report = []
@@ -40,6 +46,7 @@ def capture(depsgraph):
     result.reference_points={obj.original.name:np.array(obj.matrix_world.translation,np.float64) for obj in depsgraph.objects}
     offset = 1
     from .selector_capture import Context
+    from .holdout import masked
     selector_context=Context()
 
     for instance in depsgraph.object_instances:
@@ -55,14 +62,13 @@ def capture(depsgraph):
         instance_key = _instance_key(instance, source_name)
         # Evaluated object slots include both Geometry Nodes material additions
         # and object-linked overrides. mesh.materials alone loses the overrides.
-        material_names = [slot.material.name if slot.material else ''
-                          for slot in obj.material_slots]
+        materials = [slot.material for slot in obj.material_slots]
+        material_names = [material.name if material else '' for material in materials]
         started = time.perf_counter()
         row = Mesh(obj.original, depsgraph, matrix_world=matrix_world,
                    source_name=source_name, instance_key=instance_key,
                    material_names=material_names,selector_context=selector_context,selector_parent=instance.parent,
-                   material_blocks=[slot.material for slot in obj.material_slots])
-        from .holdout import masked
+                   material_blocks=materials, connectivity_cache=connectivity_cache)
         row.holdout=masked(obj,depsgraph.view_layer,instance.parent)
 
         # Reserve at least one identity slot so repeated empty instances also

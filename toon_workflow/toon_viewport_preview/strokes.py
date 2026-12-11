@@ -55,18 +55,20 @@ def _merge_provenance(rows,result,*,metadata=False):
         result[name]=np.concatenate([row[name] for row in rows])
 
 
-def chain_parameters(pairs,lengths,*,with_arc=False,arc_lengths=None):
+def chain_parameters(pairs,lengths,*,with_arc=False,arc_lengths=None,checkpoint=None):
     """Full uncut path arclength; branch vertices end a path, loops use IDs."""
     if with_arc and len(pairs)>dash_splitter.Budget().max_sources:
         raise dash_splitter.DashBudgetError('legacy dash traversal source budget')
     links={}
     for edge,(a,b) in enumerate(pairs):
+        if checkpoint is not None and edge % 256 == 0:checkpoint()
         links.setdefault(int(a),[]).append(edge);links.setdefault(int(b),[]).append(edge)
     remaining=set(range(len(pairs)));result=np.zeros((len(pairs),2),np.float64)
     chains=[];arc=np.zeros((len(pairs),2),np.float64) if with_arc else None
     def follow(vertex,edge):
         rows=[]
         while edge in remaining:
+            if checkpoint is not None and len(rows) % 256 == 255:checkpoint()
             remaining.remove(edge)
             a,b=map(int,pairs[edge]);forward=a==vertex
             rows.append((edge,forward));vertex=b if forward else a
@@ -75,15 +77,19 @@ def chain_parameters(pairs,lengths,*,with_arc=False,arc_lengths=None):
             if not candidates:break
             edge=min(candidates)
         chains.append(rows)
-    for vertex in sorted(links):
+    for ordinal,vertex in enumerate(sorted(links)):
+        if checkpoint is not None and ordinal % 256 == 0:checkpoint()
         if len(links[vertex])==2:continue
         for edge in links[vertex]:
             if edge in remaining:follow(vertex,edge)
     while remaining:
+        if checkpoint is not None and len(chains) % 256 == 0:checkpoint()
         edge=min(remaining);follow(int(min(pairs[edge])),edge)
-    for rows in chains:
+    for ordinal,rows in enumerate(chains):
+        if checkpoint is not None and ordinal % 256 == 0:checkpoint()
         total=sum(lengths[e] for e,_ in rows);position=0.0;arc_position=0.0
-        for edge,forward in rows:
+        for ordinal,(edge,forward) in enumerate(rows):
+            if checkpoint is not None and ordinal % 256 == 255:checkpoint()
             span=(position/total,(position+lengths[edge])/total) if total>0 else (0.0,0.0)
             result[edge]=span if forward else span[::-1]
             if with_arc:
@@ -104,6 +110,47 @@ def _dash_for(patterns,actual,scale):
     if row is None or row['mode']=='SOLID' or row['gap_length_px']==0:return None
     return dict(mode=row['mode'],dash_length_px=row['dash_length_px']*scale,
                 gap_length_px=row['gap_length_px']*scale)
+
+
+def _degree_two_chain_count(pairs, checkpoint=None):
+    """Count maximal paths and closed rings when the author owns the phase.
+
+    A half-edge ends a path unless its vertex has exactly two incidences.
+    Following paired incidences in both directions also handles a self-loop
+    or a ring consisting of two parallel edges.
+    """
+    count = len(pairs)
+    if not count:
+        return 0
+    if checkpoint is not None:
+        checkpoint()
+    vertices = pairs.reshape(-1)
+    order = np.argsort(vertices, kind='stable')
+    same = vertices[order[1:]] == vertices[order[:-1]]
+    exactly_two = same.copy()
+    exactly_two[1:] &= ~same[:-1]
+    exactly_two[:-1] &= ~same[1:]
+    positions = np.flatnonzero(exactly_two)
+    paths = count - len(positions)
+    if not len(positions):
+        return paths
+    left, right = order[positions], order[positions + 1]
+    stop = 2 * count
+    following = np.full(stop + 1, stop, dtype=np.intp)
+    following[left ^ 1] = right
+    following[right ^ 1] = left
+    # Double the distance until every open traversal has reached its end.
+    # Both orientations of a closed ring visit the same smallest edge ID.
+    minimum = np.arange(stop + 1, dtype=np.intp) // 2
+    distance = 1
+    while distance < count:
+        if checkpoint is not None:
+            checkpoint()
+        minimum = np.minimum(minimum, minimum[following])
+        following = following[following]
+        distance *= 2
+    rings = np.unique(minimum[:-1][following[:-1] != stop])
+    return paths + len(rings)
 
 
 def _empty_fragments(provenance=None):
@@ -171,17 +218,126 @@ def styled_segments(segments,parameters,width_map,alpha_map,brush,width_px,alpha
                             dash_pattern=dash_pattern,dash_arc=dash_arc)
 
 
+def _outside_padded_sides(segments,clip,projection,width,height,padding):
+    """Reject only stable, complete sources outside one old padded side."""
+    outside=np.zeros(len(segments),bool)
+    if segments.dtype!=np.float64 or not len(segments):
+        return outside
+    if (not np.isfinite([width,height,padding]).all() or width<=0 or height<=0
+            or not 0<=padding<=65536):
+        return outside
+    # The computed child endpoints are a reciprocal-w interpolation followed
+    # by another world-to-clip transform. Use a conservative envelope for both
+    # arithmetic paths, including cancellation in source-relative coordinates.
+    with np.errstate(all='ignore'):
+        world_extent=np.max(np.abs(segments),axis=1)
+        clip_extent=world_extent@np.abs(projection[:,:3]).T+np.abs(projection[:,3])
+        epsilon=512*np.finfo(np.float64).eps
+        w=clip[:,:,3]
+        stable=(np.isfinite(clip).all(axis=(1,2))&np.isfinite(clip_extent).all(axis=1)
+                &(world_extent.max(axis=1)<1e100)&(clip_extent.max(axis=1)<1e100)
+                &(w.min(axis=1)>np.maximum(epsilon*clip_extent[:,3],1e-100)))
+        # Near/far crossings and equal plane contact stay on the old clip path.
+        stable&=(w-np.abs(clip[:,:,2])>epsilon*(clip_extent[:,2]+clip_extent[:,3])[:,None]).all(axis=1)
+        for axis,screen_extent in enumerate((width,height)):
+            extent=1.+2.*padding/screen_extent
+            error=epsilon*(extent*clip_extent[:,3]+clip_extent[:,axis])
+            for sign in (-1,1):
+                side=w*extent+sign*clip[:,:,axis]
+                outside|=stable&(side< -error[:,None]).all(axis=1)
+    return outside
+
+
+def _continuous_spans(indices, parameters, brush):
+    """Yield bounded batches of (source ordinal, screen-phase endpoints) in source order."""
+    curves = [brush[key] for key in ('size_curve', 'alpha_curve') if brush[key] is not None]
+    for curve in curves:
+        curve_values(curve, np.empty(0))
+    knots = np.unique(np.concatenate([np.linspace(0., 1., len(c)) for c in curves])) if curves else np.empty(0)
+    with_midpoint = ((brush['size_curve'] is not None and brush['width_map'] is not None) or
+                     (brush['alpha_curve'] is not None and brush['alpha_map'] is not None))
+    block = max(1, 8192 // (len(knots) + 2))
+    for start in range(0, len(indices), block):
+        ids = indices[start:start + block]
+        begin, end = parameters[ids].T
+        cuts = np.zeros((len(ids), len(knots) + 2), np.float64)
+        cuts[:, -1] = 1.
+        if len(knots):
+            phase = cuts[:, 1:-1]
+            delta = (end - begin)[:, None]
+            np.divide(knots - begin[:, None], delta, out=phase, where=delta != 0)
+            phase[(phase <= 0.) | (phase >= 1.) | ~np.isfinite(phase)] = 0.
+            cuts.sort(axis=1)
+        row, column = np.nonzero(cuts[:, 1:] > cuts[:, :-1])
+        lo, hi = cuts[row, column], cuts[row, column + 1]
+        if with_midpoint:
+            middle = (lo + hi) * .5
+            q = np.column_stack((lo, middle, middle, hi)).reshape(-1, 2)
+            row = np.repeat(row, 2)
+            valid = q[:, 1] > q[:, 0]
+            q, row = q[valid], row[valid]
+        else:
+            q = np.column_stack((lo, hi))
+        yield ids[row], q
+
+
 def _styled_segments(segments,parameters,width_map,alpha_map,brush,width_px,alpha_scale,supports,
-                     projection,width,height,*,provenance=None,dash_pattern=None,dash_arc=None,dash_budget=None):
-    clip=np.concatenate((segments,np.ones((*segments.shape[:2],1))),axis=2)@np.asarray(projection,np.float64).T
+                     projection,width,height,*,provenance=None,dash_pattern=None,dash_arc=None,dash_budget=None,
+                     stage_counts=None):
+    projection=np.asarray(projection,np.float64)
+    clip=np.concatenate((segments,np.ones((*segments.shape[:2],1))),axis=2)@projection.T
     dash_on=dash_splitter._pattern(dash_pattern) is not None
+    padding=brush.get('_projection_padding',0.)
+    alpha_references=[]
+    input_indices=range(len(segments))
     if dash_on:
         if dash_budget is None:dash_budget=dict(sources=0,intervals=0,styled=0)
-        dash_spans=_dash_spans(segments,clip,dash_arc,projection,width,height,dash_pattern,dash_budget,padding=brush.get('_projection_padding',0.))
-    world_rows=[];width_rows=[];alpha_rows=[];support_rows=[];alpha_references=[];alpha_ids=[]
+        dash_spans=_dash_spans(segments,clip,dash_arc,projection,width,height,dash_pattern,dash_budget,padding=padding)
+        if stage_counts is not None:stage_counts['parent_outside']=0
+    else:
+        refs=source_alpha.function_references(clip,parameters,alpha_map,brush['alpha_curve'],alpha_scale,width,height,
+                                              _columns=brush.get('_source_alpha_curves'))
+        if type(refs) is tuple:
+            alpha_references,reference_ids=refs
+        else:
+            reference_ids=np.full(len(segments),-1,np.int64)
+            for index,ref in enumerate(refs):
+                if ref is not None:
+                    reference_ids[index]=len(alpha_references)
+                    alpha_references.append(ref)
+        outside=_outside_padded_sides(segments,clip,projection,width,height,padding)
+        if np.any(outside):
+            # Keep existing type/shape rejection for curves, including fully
+            # clipped groups. Nonfinite per-source data still goes through the
+            # original style and projection logic.
+            for name in ('size_curve','alpha_curve'):
+                curve_values(brush[name],np.empty(0))
+            outside&=((parameters>=0)&(parameters<=1)).all(axis=1)
+            outside&=np.isfinite(width_map).all(axis=1)&np.isfinite(alpha_map).all(axis=1)
+            input_indices=np.flatnonzero(~outside)
+        if stage_counts is not None:stage_counts['parent_outside']=int(np.count_nonzero(outside))
+    world_rows=[];width_rows=[];alpha_rows=[];support_rows=[];alpha_ids=[]
     source_rows=[] if provenance is not None else None
-    for j in range(len(segments)):
-        if dash_on and j not in dash_spans:continue
+    if not dash_on:
+        for ids,q in _continuous_spans(np.asarray(input_indices, np.int64), parameters, brush):
+            w0,w1=clip[ids,0,3,None],clip[ids,1,3,None]
+            u=q.copy()
+            positive=(w0[:,0]>0)&(w1[:,0]>0)
+            if positive.any():
+                t=q[positive];a=w0[positive];b=w1[positive]
+                u[positive]=(t/b)/((1-t)/a+t/b)
+            phase=parameters[ids,:1]+q*(parameters[ids,1:]-parameters[ids,:1])
+            width_rows.append((width_map[ids,:1]+u*(width_map[ids,1:]-width_map[ids,:1]))
+                              *curve_values(brush['size_curve'],phase)*width_px)
+            alpha_rows.append((alpha_map[ids,:1]+u*(alpha_map[ids,1:]-alpha_map[ids,:1]))
+                              *curve_values(brush['alpha_curve'],phase)*alpha_scale)
+            world_rows.append(segments[ids,:1]+u[:,:,None]*(segments[ids,1:]-segments[ids,:1]))
+            support_rows.append(supports[ids])
+            alpha_ids.append(reference_ids[ids])
+            if source_rows is not None:source_rows.append(ids)
+        input_indices=()
+    for j in input_indices:
+        if j not in dash_spans:continue
         c0,c1=parameters[j];cuts=[0.0,1.0]
         if c0!=c1:
             for key in ('size_curve','alpha_curve'):
@@ -193,13 +349,12 @@ def _styled_segments(segments,parameters,width_map,alpha_map,brush,width_px,alph
         if ((brush['size_curve'] is not None and brush['width_map'] is not None) or
             (brush['alpha_curve'] is not None and brush['alpha_map'] is not None)):
             q=np.unique(np.concatenate((q,(q[:-1]+q[1:])*.5)))
-        if dash_on:
-            pairs=[]
-            for lo,hi in dash_spans[j]:
-                cuts=np.concatenate(([lo],q[(q>lo)&(q<hi)],[hi]))
-                pairs.append(np.column_stack((cuts[:-1],cuts[1:])))
-            pairs=np.concatenate(pairs)
-            q=pairs.reshape(-1)
+        pairs=[]
+        for lo,hi in dash_spans[j]:
+            cuts=np.concatenate(([lo],q[(q>lo)&(q<hi)],[hi]))
+            pairs.append(np.column_stack((cuts[:-1],cuts[1:])))
+        pairs=np.concatenate(pairs)
+        q=pairs.reshape(-1)
         w0,w1=clip[j,:,3]
         u=(q/w1)/((1-q)/w0+q/w1) if w0>0 and w1>0 else q
         phase=c0+q*(c1-c0)
@@ -210,24 +365,22 @@ def _styled_segments(segments,parameters,width_map,alpha_map,brush,width_px,alph
         alpha_id=-1
         if ref is not None:
             alpha_id=len(alpha_references);alpha_references.append(ref)
-        count=len(pairs) if dash_on else len(q)-1
+        count=len(pairs)
         alpha_ids.append(np.full(count,alpha_id,np.int64))
         points=segments[j,0]+u[:,None]*(segments[j,1]-segments[j,0])
-        if dash_on:
-            dash_budget['styled']+=count
-            if dash_budget['styled']>dash_splitter.Budget().max_fragments_total:
-                raise dash_splitter.DashBudgetError('frame styled dash fragment budget')
-            world_rows.append(points.reshape(-1,2,3));width_rows.append(widths.reshape(-1,2));alpha_rows.append(alphas.reshape(-1,2))
-        else:
-            world_rows.append(np.stack((points[:-1],points[1:]),axis=1))
-            width_rows.append(np.stack((widths[:-1],widths[1:]),axis=1))
-            alpha_rows.append(np.stack((alphas[:-1],alphas[1:]),axis=1))
+        dash_budget['styled']+=count
+        if dash_budget['styled']>dash_splitter.Budget().max_fragments_total:
+            raise dash_splitter.DashBudgetError('frame styled dash fragment budget')
+        world_rows.append(points.reshape(-1,2,3));width_rows.append(widths.reshape(-1,2));alpha_rows.append(alphas.reshape(-1,2))
         support_rows.append(np.tile(supports[j],(count,1)))
         if source_rows is not None:source_rows.append(np.full(count,j,np.int64))
-    if not world_rows:return _empty_fragments(provenance)
+    if not world_rows:
+        result=_empty_fragments(provenance)
+        result['alpha_references']=alpha_references
+        return result
     full=np.concatenate(world_rows);ws=np.concatenate(width_rows);aa=np.concatenate(alpha_rows)
     supports=np.concatenate(support_rows).astype(np.float32)
-    projected,kept,source_u=project_segments(full,projection,width,height,with_parameters=True,padding=brush.get('_projection_padding',0.))
+    projected,kept,source_u=project_segments(full,projection,width,height,with_parameters=True,padding=padding)
     clipped=full[kept,0,None,:]+source_u[:,:,None]*(full[kept,1]-full[kept,0])[:,None,:]
     subclip=np.concatenate((full[kept],np.ones((*full[kept].shape[:2],1))),axis=2)@np.asarray(projection,np.float64).T
     denom=(1-source_u)*subclip[:,0,3,None]+source_u*subclip[:,1,3,None]
@@ -259,19 +412,24 @@ def _merge(rows):
 
 
 def _styled_segments_steps(segments,parameters,width_map,alpha_map,brush,width_px,alpha_scale,
-                           supports,projection,width,height,*,provenance=None,dash_pattern=None,dash_arc=None,dash_budget=None):
+                           supports,projection,width,height,*,provenance=None,dash_pattern=None,dash_arc=None,dash_budget=None,_native_routed=None,_parent_clip=None):
     """Keep complete chain phases; yield only between independent source batches."""
     _validate_provenance(provenance,len(segments))
     rows=[]
+    style=_native_routed.styled if _native_routed else _styled_segments
     if dash_budget is None:dash_budget=dict(sources=0,intervals=0,styled=0)
     for first in range(0,len(segments),128):
         end=min(first+128,len(segments))
         batch_provenance=None if provenance is None else {name:values[first:end] for name,values in provenance.items()}
-        rows.append(_styled_segments(segments[first:end],parameters[first:end],
+        counts={}
+        native_columns={} if _parent_clip is None else {"_parent_clip":_parent_clip[first:end]}
+        rows.append(style(segments[first:end],parameters[first:end],
             width_map[first:end],alpha_map[first:end],brush,width_px,alpha_scale,
             supports[first:end],projection,width,height,provenance=batch_provenance,
-            dash_pattern=dash_pattern,dash_arc=None if dash_arc is None else dash_arc[first:end],dash_budget=dash_budget))
-        yield dict(stage='style',sources_done=end,sources_total=len(segments))
+            dash_pattern=dash_pattern,dash_arc=None if dash_arc is None else dash_arc[first:end],dash_budget=dash_budget,
+            stage_counts=counts,**native_columns))
+        yield dict(stage='style',sources_done=end,sources_total=len(segments),parent_candidates=end-first,
+            parent_outside=counts['parent_outside'],emitted_primitives=len(rows[-1]['projected']))
     if not rows:
         result=dict(world=np.empty((0,2,3)),projected=np.empty((0,2,3),np.float32),
                     supports=np.empty((0,2),np.float32),widths=np.empty((0,2),np.float32),
@@ -295,48 +453,70 @@ def build_layers(*args,**kwargs):
 
 
 def _routed_mesh_steps(row,mesh_index,groups,aliases,overrides,plan,view,projection,perspective,width,height,scale,settings,
-                       buckets,report,coverage,dash_budget,include_provenance,chain_phase,map_amounts,dash_patterns,object_partition,function_visibility=False):
+                       buckets,report,coverage,dash_budget,include_provenance,chain_phase,map_amounts,dash_patterns,object_partition,function_visibility=False,checkpoint=None,view_inputs=None):
     """Active autonomous wire groups plus unchanged legacy source semantics.
 
     This consumer keeps full source metrics and every existing author path;
     the default legacy producer below never enters it.
     """
-    facing=row.facing(view,perspective) if len(row.normals) else np.empty(0,bool)
     from . import edge_sources
     from . import object_view
-    mesh=source_routes.MeshArrays(row.name,row.categories(view,perspective),row.counts,row.faces0,row.faces1,
-        row.face_material_names,facing,row.original_edge_count,row.virtual_edges,
-        object_view.predicates(row,mesh_index,view,perspective,object_partition)
-            if any(g.get('edge_sources',{}).get('enabled') for g in groups) else None,
-        getattr(row,'selector_meta',None))
+    # Independent Lines select their own owners but share one evaluated view.
+    # Only retain the input arrays for the lifetime of this style build.
+    inputs = {} if view_inputs is None else view_inputs.setdefault(mesh_index, {})
+    native_backend=plan.get("_native_routed")
+    if 'kinds' not in inputs:
+        inputs['kinds'] = row.categories(view, perspective)
+        inputs['facing'] = row.facing(view, perspective) if len(row.normals) else np.empty(0, bool)
+    predicates = None
+    if any(g.get('edge_sources', {}).get('enabled') for g in groups):
+        if 'predicates' not in inputs:
+            inputs['predicates'] = edge_sources.predicates(row, view, perspective)
+        predicates = inputs['predicates']
+        if object_partition is not None:
+            predicates = dict(predicates, object_parent=object_partition['parents'][mesh_index],
+                              object_open=object_partition['opened'][mesh_index])
+    mesh=source_routes.MeshArrays(row.name,inputs['kinds'],row.counts,row.faces0,row.faces1,
+        row.face_material_names,inputs['facing'],row.original_edge_count,row.virtual_edges,
+        predicates,getattr(row,'selector_meta',None))
     actuals={(group['id'],slot):aliases.get((group['id'],slot),group['brush_meta'][slot]['uid'] or slot)
              for group in groups for slot in group['brush_slots']}
     routed=source_routes.select_plan(mesh,groups,actuals,
         {gid:control.enabled for gid,control in overrides.items()},
         source_categories=plan['settings'].get('source_categories',['selected','smoothing']),
-        include_open=plan['settings'].get('include_open',True),visibility=settings.visibility)
+        include_open=plan['settings'].get('include_open',True),visibility=settings.visibility,checkpoint=checkpoint,
+        _route_selector=native_backend.route if native_backend else None)
     yield dict(stage='classify',object=row.name)
     chain_count=0;cross_eye=False
     for selection in routed.selections:
+        if checkpoint is not None:checkpoint()
         group=groups[selection.group_index];control=overrides.get(group['id'])
         slot=selection.slot;ids=selection.ids;channel=selection.channel;actual=selection.actual
         brush=group['brushes'][slot];pairs=row.edges[ids]
         traced_actual=aliases.get((group['id'],slot))
         amount=map_amount.factor(map_amounts,traced_actual)
         sample_brush=map_amount.consumer_brush(brush,amount)
+        if plan.get('_source_alpha_curves') is not None:
+            sample_brush=dict(sample_brush,_source_alpha_curves=plan['_source_alpha_curves'])
         dash_pattern=_dash_for(dash_patterns,traced_actual,scale)
         corners=np.where(selection.sides[:,None]==0,row.corners0[ids],row.corners1[ids])
         segments=row.vertices[pairs].astype(np.float64)
         clip=np.concatenate((segments,np.ones((*segments.shape[:2],1))),axis=2)@np.asarray(projection,np.float64).T
-        valid=np.abs(clip[:,:,3])>1e-12
         cross_eye|=not bool(np.all(clip[:,:,3]>0))
-        xy=np.divide(clip[:,:,:2],clip[:,:,3,None],out=np.zeros_like(clip[:,:,:2]),where=valid[:,:,None])
-        xy*=np.array([width,height])*.5
-        lengths=np.linalg.norm(xy[:,1]-xy[:,0],axis=1)
         dash_arc=None
-        if dash_pattern is None:cp,chains=chain_parameters(pairs,lengths)
-        else:cp,chains,dash_arc=chain_parameters(pairs,lengths,with_arc=True,
-            arc_lengths=_dash_metric_lengths(clip,width,height))
+        policy_enabled=chain_phase is not None and actual in chain_phase.get('enabled_actuals',())
+        if policy_enabled and dash_pattern is None:
+            chains = _degree_two_chain_count(pairs, checkpoint)
+        else:
+            valid=np.abs(clip[:,:,3])>1e-12
+            xy=np.divide(clip[:,:,:2],clip[:,:,3,None],out=np.zeros_like(clip[:,:,:2]),where=valid[:,:,None])
+            xy*=np.array([width,height])*.5
+            lengths=np.linalg.norm(xy[:,1]-xy[:,0],axis=1)
+            if dash_pattern is None:
+                cp,chains=chain_parameters(pairs,lengths,checkpoint=checkpoint)
+            else:
+                cp,chains,dash_arc=chain_parameters(pairs,lengths,with_arc=True,
+                    arc_lengths=_dash_metric_lengths(clip,width,height),checkpoint=checkpoint)
         chain_count+=chains
         wm=(np.ones((len(ids),2),np.float64) if amount==0 else
             map_amount.mix(map_endpoints(brush['width_map'],row.layers,pairs,corners),amount))
@@ -353,10 +533,10 @@ def _routed_mesh_steps(row,mesh_index,groups,aliases,overrides,plan,view,project
         if include_provenance or partition_on:
             provenance=dict(source_indices=ids.astype(np.int64),source_mesh_indices=np.full(len(ids),mesh_index,np.int32),
                 source_kinds=selection.source_kinds,category_bits=selection.category_bits)
-        policy_enabled=chain_phase is not None and actual in chain_phase.get('enabled_actuals',())
         if not policy_enabled:
             fragments=yield from _styled_segments_steps(segments,cp,wm,am,sample_brush,px,alpha_scale,tags,projection,width,height,
-                provenance=provenance,dash_pattern=dash_pattern,dash_arc=dash_arc,dash_budget=dash_budget)
+                provenance=provenance,dash_pattern=dash_pattern,dash_arc=dash_arc,dash_budget=dash_budget,
+                _native_routed=native_backend,_parent_clip=clip if native_backend else None)
         else:
             keys=[(mesh_index,group['id'],slot,channel,int(edge)) for edge in ids]
             lookup=chain_phase['boundary']
@@ -376,11 +556,13 @@ def _routed_mesh_steps(row,mesh_index,groups,aliases,overrides,plan,view,project
                 arcs=np.asarray([arc_lookup[key] for key in keys],np.float64)[active]
             fragments=yield from _styled_segments_steps(segments[active],parameters[active],wm[active],am[active],sample_brush,
                 px,alpha_scale,tags[active],projection,width,height,provenance=source_tags,dash_pattern=dash_pattern,
-                dash_arc=arcs,dash_budget=dash_budget)
+                dash_arc=arcs,dash_budget=dash_budget,_native_routed=native_backend,
+                _parent_clip=clip[active] if native_backend else None)
         if partition_on:
             from .object_fragments import cut
             fragments=cut(fragments,row,mesh_index,channel,object_view.partition_for(plan,group,channel,object_partition),projection,width,height,
-                line_functions=function_visibility)
+                line_functions=function_visibility,checkpoint=checkpoint,
+                _select=native_backend.cut if native_backend else None)
             if not include_provenance:
                 for name in _PROVENANCE_DTYPES:fragments.pop(name,None)
         _admit_dash_layer(fragments,dash_pattern,dash_budget)
@@ -398,40 +580,58 @@ def _routed_mesh_steps(row,mesh_index,groups,aliases,overrides,plan,view,project
     return chain_count,cross_eye
 
 
-def build_layers_steps(geometry,plan,view,projection,perspective,width,height,scale,settings,*,allow_intersection_capture=True,include_provenance=False,chain_phase=None,map_amounts=None,dash_patterns=None):
-    from . import line_hierarchy
-    batches=line_hierarchy.batches(plan)
+def build_layers_steps(geometry,plan,view,projection,perspective,width,height,scale,settings,*,allow_intersection_capture=True,include_provenance=False,chain_phase=None,map_amounts=None,dash_patterns=None,scheduler=None,owner=None,checkpoint=None,_effects=None,_view_inputs=None,source_filter=None,_material_cache=None,compact_brush_records=False,compact_source_alpha=False,_alpha_curves=None,_native_routed=None,
+                       _paint=None,_line_visibility=None):
+    from . import line_hierarchy, brush_effects, brush_engine
+    effects = _paint.effects if _paint is not None else (
+        brush_effects.records(plan['raw']) if _effects is None else _effects)
+    if _native_routed is None and compact_source_alpha and source_filter is None and getattr(geometry,'evaluation',None)=='RENDER':
+        from .native_routed import create
+        _native_routed=create()
+    if compact_source_alpha and _alpha_curves is None and source_filter is None:
+        _alpha_curves = source_alpha.columns.Curves()
+    batches = line_hierarchy.batches(plan) if _paint is None else _paint.lines
     if batches is not None:
         layers=[]; reports=[]
-        for line,ids in batches:
-            sub=line_hierarchy.slice_plan(plan,ids,scale=scale)
+        view_inputs = {} if len(batches) > 1 else None
+        material_cache = {} if _paint is None and len(batches) > 1 else None
+        entries = ((line, line_hierarchy.slice_plan(plan, ids, scale=scale), None)
+                   for line, ids in batches) if _paint is None else batches
+        for line, sub, visibility in entries:
             parts,report=yield from build_layers_steps(geometry,sub,view,projection,perspective,width,height,scale,settings,
                 allow_intersection_capture=allow_intersection_capture,include_provenance=include_provenance,
-                chain_phase=chain_phase,map_amounts=map_amounts,dash_patterns=dash_patterns)
+                chain_phase=chain_phase,map_amounts=map_amounts,dash_patterns=dash_patterns,scheduler=scheduler,owner=owner,checkpoint=checkpoint,_effects=effects,_view_inputs=view_inputs,source_filter=source_filter,_material_cache=material_cache,
+                compact_brush_records=compact_brush_records,_alpha_curves=_alpha_curves,_native_routed=_native_routed,
+                _line_visibility=visibility)
             for layer in parts:
                 layer['line_id']=line['id']
                 layer['elements_only']=bool(layer.get('elements_only',False) or line.get('elements_only',False))
             layers.extend(parts);reports.append(dict(line=line['id'],name=line['name'],priority=line['priority'],report=report))
         return layers,dict(lines=reports,layers=len(layers),native_equivalent=False,
             authority='independent resolved Lines; connected LineSets compete only within each Line')
-    from . import brush_effects,brush_engine
-    effects=brush_effects.records(plan['raw'])
     if effects:
         include_provenance=True
         # Compile-only copies carry the clip margin; source authors stay exact.
-        import copy
-        plan=copy.deepcopy(plan)
         aliases={(a['group'],a['slot']):a['brush_id'] for a in plan['raw']['request'].get('boundary_aliases',[])}
+        padded = []
         for group in plan['groups']:
+            brushes = dict(group['brushes'])
             for slot,brush in group['brushes'].items():
                 effect=effects.get(aliases.get((group['id'],slot)))
-                if effect:brush['_projection_padding']=max(brush.get('_projection_padding',0.),effect['raster']['off_screen_distance']*scale)
+                if effect:
+                    brushes[slot] = dict(brush, _projection_padding=max(brush.get('_projection_padding',0.),
+                                                                       effect['raster']['off_screen_distance']*scale))
+            padded.append(dict(group, brushes=brushes))
+        plan = dict(plan, groups=padded)
     from .holdout import active as holdout_active
     from .line_functions import visibility_effective
-    function_visibility=visibility_effective(geometry,plan,{g.name for g in settings.groups if g.enabled}) or holdout_active(geometry)
+    function_visibility = _paint.visibility if _paint is not None else _line_visibility
+    if function_visibility is None:
+        function_visibility=visibility_effective(geometry,plan,{g.name for g in settings.groups if g.enabled},
+                                                 checkpoint=checkpoint,_material_cache=_material_cache) or holdout_active(geometry)
     # Private per-call plan: painting consumes the same runtime source decision
     # without mutating the cached author plan or consulting Blender in workers.
-    plan=dict(plan,_line_function_visibility=function_visibility)
+    plan=dict(plan,_line_function_visibility=function_visibility,_source_alpha_curves=_alpha_curves,_native_routed=_native_routed)
     if function_visibility or 'line_functions' in plan['raw']['request']:include_provenance=True
     buckets={};report=[];chain_count=0;cross_eye=False
     dash_budget=dict(sources=0,intervals=0,styled=0)
@@ -439,16 +639,18 @@ def build_layers_steps(geometry,plan,view,projection,perspective,width,height,sc
     overrides={item.name:item for item in settings.groups}
     groups=sorted(plan['groups'],key=lambda g:g['priority'],reverse=True)
     from . import object_view
-    object_partition=yield from object_view.prepare_steps(geometry,plan,view,projection,width,height,perspective,pixel_scale=scale)
+    object_partition=yield from object_view.prepare_steps(geometry,plan,view,projection,width,height,perspective,
+                                                        pixel_scale=scale,scheduler=scheduler,owner=owner,checkpoint=checkpoint)
     categories=set(plan['settings'].get('source_categories',['selected','smoothing']))
     aliases={(x['group'],x['slot']):x['brush_id'] for x in plan['raw']['request'].get('boundary_aliases',[])}
     wire_active=source_routes.active(groups)
     for mesh_index,row in enumerate(geometry.meshes):
+        if checkpoint is not None:checkpoint()
         if getattr(row,'holdout',False):continue
         if wire_active:
             mesh_chains,mesh_cross_eye=yield from _routed_mesh_steps(row,mesh_index,groups,aliases,overrides,plan,view,projection,
                 perspective,width,height,scale,settings,buckets,report,coverage,dash_budget,include_provenance,chain_phase,
-                map_amounts,dash_patterns,object_partition,function_visibility)
+                map_amounts,dash_patterns,object_partition,function_visibility,checkpoint=checkpoint,view_inputs=_view_inputs)
             chain_count+=mesh_chains;cross_eye|=mesh_cross_eye
             continue
         kinds=row.categories(view,perspective)
@@ -460,6 +662,7 @@ def build_layers_steps(geometry,plan,view,projection,perspective,width,height,sc
         sides=np.zeros(len(row.edges),np.int8)
         facing=row.facing(view,perspective) if len(row.normals) else np.empty(0,bool)
         for gi,group in enumerate(groups):
+            if checkpoint is not None:checkpoint()
             from .selector_bindings import face_membership
             object_match,faces=face_membership(row.name,row.face_material_names,group,getattr(row,'selector_meta',None))
             if len(row.face_material_names):
@@ -475,6 +678,7 @@ def build_layers_steps(geometry,plan,view,projection,perspective,width,height,sc
                 prefer1|=m1&facing[row.faces1]&(~facing[row.faces0])
             sides[match&prefer1]=1
         for gi,group in enumerate(groups):
+            if checkpoint is not None:checkpoint()
             control=overrides.get(group['id'])
             if control is not None and not control.enabled:continue
             mask=owner==gi
@@ -493,6 +697,8 @@ def build_layers_steps(geometry,plan,view,projection,perspective,width,height,sc
                 actual=traced_actual if traced_actual is not None else group['brush_meta'][slot]['uid'] or slot
                 amount=map_amount.factor(map_amounts,traced_actual)
                 sample_brush=map_amount.consumer_brush(brush,amount)
+                if plan.get('_source_alpha_curves') is not None:
+                    sample_brush=dict(sample_brush,_source_alpha_curves=plan['_source_alpha_curves'])
                 dash_pattern=_dash_for(dash_patterns,traced_actual,scale)
                 corners=np.where(sides[ids,None]==0,row.corners0[ids],row.corners1[ids])
                 segments=row.vertices[pairs].astype(np.float64)
@@ -503,9 +709,9 @@ def build_layers_steps(geometry,plan,view,projection,perspective,width,height,sc
                 xy*=np.array([width,height])*.5
                 lengths=np.linalg.norm(xy[:,1]-xy[:,0],axis=1)
                 dash_arc=None
-                if dash_pattern is None:cp,chains=chain_parameters(pairs,lengths)
+                if dash_pattern is None:cp,chains=chain_parameters(pairs,lengths,checkpoint=checkpoint)
                 else:cp,chains,dash_arc=chain_parameters(pairs,lengths,with_arc=True,
-                    arc_lengths=_dash_metric_lengths(clip,width,height))
+                    arc_lengths=_dash_metric_lengths(clip,width,height),checkpoint=checkpoint)
                 chain_count+=chains
                 wm=(np.ones((len(ids),2),np.float64) if amount==0 else
                     map_amount.mix(map_endpoints(brush['width_map'],row.layers,pairs,corners),amount))
@@ -526,7 +732,7 @@ def build_layers_steps(geometry,plan,view,projection,perspective,width,height,sc
                                                 [1,8,32],default=0).astype(np.uint16))
                 if chain_phase is None or actual not in chain_phase.get('enabled_actuals',()):
                     fragments=yield from _styled_segments_steps(segments,cp,wm,am,sample_brush,px,alpha_scale,tags,projection,width,height,provenance=provenance,
-                        dash_pattern=dash_pattern,dash_arc=dash_arc,dash_budget=dash_budget)
+                        dash_pattern=dash_pattern,dash_arc=dash_arc,dash_budget=dash_budget,_native_routed=_native_routed)
                     for channel,enabled in (('VISIBLE',group['visible_enabled']),('HIDDEN',group['hidden_enabled'])):
                         if not enabled or settings.visibility not in (channel,'BOTH'):continue
                         _admit_dash_layer(fragments,dash_pattern,dash_budget)
@@ -558,7 +764,7 @@ def build_layers_steps(geometry,plan,view,projection,perspective,width,height,sc
                             arcs=np.asarray([arc_lookup[key] for key in keys],np.float64)[active]
                         fragments=yield from _styled_segments_steps(segments[active],parameters[active],wm[active],am[active],
                             sample_brush,px,alpha_scale,tags[active],projection,width,height,provenance=source_tags,
-                            dash_pattern=dash_pattern,dash_arc=arcs,dash_budget=dash_budget)
+                            dash_pattern=dash_pattern,dash_arc=arcs,dash_budget=dash_budget,_native_routed=_native_routed)
                         _admit_dash_layer(fragments,dash_pattern,dash_budget)
                         key=(group['priority'],group['id'],actual,channel)
                         layer=dict(**fragments,**coverage,color=brush['color'],visibility=channel)
@@ -570,16 +776,20 @@ def build_layers_steps(geometry,plan,view,projection,perspective,width,height,sc
                             chains=chains,width_px=float(px),phase_policy='autonomous full-source split/orientation/min'))
     from .intersection_strokes import add_layers_steps
     intersection_report=yield from add_layers_steps(geometry,plan,view,projection,perspective,width,height,scale,settings,buckets,allow_capture=allow_intersection_capture,include_provenance=include_provenance,chain_phase=chain_phase,map_amounts=map_amounts,
-        dash_patterns=dash_patterns,dash_budget=dash_budget)
+        dash_patterns=dash_patterns,dash_budget=dash_budget,checkpoint=checkpoint,_effects=effects,
+        _support_cache=_view_inputs)
     # Same actual brush identity shares a max-alpha layer across mesh sources.
     order={(r['group_id'],r['brush_id']):r['order'] for r in plan['raw']['request'].get('layers',[])}
     def layer_order(key):
         priority,gid,actual,channel=key
         return (priority,order.get((gid,actual),1000),actual,channel=='VISIBLE')
     layers=[_merge(buckets[key]) for key in sorted(buckets,key=layer_order)]
+    if source_filter is not None:
+        layers = source_filter(layers)
     from . import line_functions
-    layers=line_functions.apply(geometry,plan,layers)
-    layers,brush_report=brush_engine.apply_layers(geometry,plan,layers,view,width,height,scale,projection=projection)
+    layers=line_functions.apply(geometry,plan,layers,checkpoint=checkpoint)
+    layers,brush_report=brush_engine.apply_layers(geometry,plan,layers,view,width,height,scale,projection=projection,checkpoint=checkpoint,effects=effects,
+        compact_reduction=compact_brush_records)
     return layers,dict(groups=len(groups),layers=len(layers),chains=chain_count,rows=report,
         authority='editor/boundary and explicit intersection request; autonomous viewport preview',
         intersections=intersection_report,brush_effects=brush_report,

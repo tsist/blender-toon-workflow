@@ -15,6 +15,7 @@ from .geometry import _camera_parameters, _require
 from .visibility import _screen_interval
 from .analytic_visibility import _ProjectedIndex, _triangle_intervals, _clip_positive
 from .intervals import UnresolvedVisibility, union_intervals, subtract_intervals
+from .source_records import _PackedSource
 
 
 def _edge_id(value):
@@ -39,7 +40,7 @@ class _TriangleMembership:
         return bool(np.any(self.triangles[rows] == b))
 
 
-def _validate_sources(objects, edges):
+def _validate_sources(objects, edges, checkpoint=None):
     _require(isinstance(objects, (list, tuple)) and isinstance(edges, (list, tuple)),
              'Objects and edge_records must be lists or tuples')
     lookup = {}
@@ -61,8 +62,14 @@ def _validate_sources(objects, edges):
                      'Invalid original triangle_polygon ownership: ' + oid)
     _require(len(objects) <= np.iinfo(np.int32).max, 'Original object index exceeds packed int32 capacity')
     seen = set()
-    for edge in edges:
-        _require(isinstance(edge, dict), 'Source edge must be a dictionary')
+    recent_columns = None
+    recent_certificate = False
+    for ordinal,edge in enumerate(edges):
+        if checkpoint is not None and ordinal % 256 == 0:
+            checkpoint()
+            recent_columns, recent_certificate = None, False
+        packed = type(edge) is _PackedSource
+        _require(packed or isinstance(edge, dict), 'Source edge must be a dictionary')
         _require(all(k in edge for k in ('object_id','edge_id','original_edge_id','source','kind','vertex_ids','world','xy','depth','u0','u1')),
                  'Missing source identity or geometry')
         oid, eid = edge['object_id'], edge['edge_id']
@@ -73,12 +80,18 @@ def _validate_sources(objects, edges):
         _require(edge['kind'] in ('silhouette','open'), 'Unsupported source candidate kind')
         _require(isinstance(edge['source'], (list, tuple)) and tuple(edge['source']) == (oid,eid,edge['kind']),
                  'Inconsistent source identity')
-        vertices = np.asarray(edge['vertex_ids'])
         nv = len(lookup[oid]['world_vertices'])
-        _require(vertices.shape == (2,) and vertices.dtype.kind in 'iu' and
-                 bool(((vertices >= 0) & (vertices < nv)).all()) and vertices[0] != vertices[1],
-                 'Invalid source vertex IDs')
-        pair = tuple(sorted(map(int, vertices)))
+        vertices = edge['vertex_ids']
+        if type(vertices) is tuple and len(vertices) == 2 and all(type(v) is int for v in vertices):
+            a,b = vertices
+            _require(0 <= a < nv and 0 <= b < nv and a != b, 'Invalid source vertex IDs')
+            pair = (a,b) if a < b else (b,a)
+        else:
+            vertices = np.asarray(vertices)
+            _require(vertices.shape == (2,) and vertices.dtype.kind in 'iu' and
+                     bool(((vertices >= 0) & (vertices < nv)).all()) and vertices[0] != vertices[1],
+                     'Invalid source vertex IDs')
+            pair = tuple(sorted(map(int, vertices)))
         if type(eid) is int:
             original = np.asarray(lookup[oid]['arrays']['edges'])
             _require(eid < len(original) and tuple(sorted(map(int, original[eid]))) == pair,
@@ -91,11 +104,19 @@ def _validate_sources(objects, edges):
                 memberships[oid] = _TriangleMembership(lookup[oid]['arrays']['triangles'], nv)
             _require(memberships[oid].contains(*pair),
                      'Virtual source pair is absent from original triangles')
-        for field, shape in (('world',(2,3)),('xy',(2,2)),('depth',(2,))):
-            value = np.asarray(edge[field])
-            _require(value.shape == shape and value.dtype.kind in 'biuf' and bool(np.isfinite(value).all()),
-                     'Invalid source ' + field)
+        columns = edge.geometry_block() if packed else None
+        if columns is not recent_columns:
+            recent_columns = columns
+            recent_certificate = columns is not None and columns.geometry_is_certified()
+        if not recent_certificate:
+            for field, shape in (('world',(2,3)),('xy',(2,2)),('depth',(2,))):
+                value = np.asarray(edge[field])
+                _require(value.shape == shape and value.dtype.kind in 'biuf' and bool(np.isfinite(value).all()),
+                         'Invalid source ' + field)
         u0, u1 = edge['u0'], edge['u1']
+        if type(u0) is type(u1) is float:
+            _require(0 <= u0 <= u1 <= 1, 'Invalid original source parameter')
+            continue
         _require(not isinstance(u0,(bool,np.bool_)) and not isinstance(u1,(bool,np.bool_)) and
                  np.isscalar(u0) and np.isscalar(u1), 'Invalid original source parameter')
         try:

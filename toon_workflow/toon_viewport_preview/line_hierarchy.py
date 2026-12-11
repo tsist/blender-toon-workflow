@@ -117,9 +117,17 @@ def active_groups(plan):
     return [g for g in plan['groups'] if g['id'] in ids]
 
 
-def slice_plan(plan, ids, *, scale=1.):
+def slice_plan(plan, ids, *, scale=1., _borrow_groups=False):
     """Filter every group consumer while retaining its protected source archive."""
-    ids=set(ids); result=dict(plan,groups=copy.deepcopy([g for g in plan['groups'] if g['id'] in ids]),_line_slice=True)
+    ids = set(ids)
+    groups = [group for group in plan['groups'] if group['id'] in ids]
+    if _borrow_groups:
+        # The paint owner holds the compiled source for the whole request.
+        # Only projection padding is written into the per-Line brush records.
+        groups = [dict(group) for group in groups]
+    else:
+        groups = copy.deepcopy(groups)
+    result = dict(plan, groups=groups, _line_slice=True)
     result['_all_groups']=plan.get('_all_groups',active_groups(plan))
     options=result['groups'][0].get('line_options',LINE_OPTIONS) if result['groups'] else LINE_OPTIONS
     result['line_options']=copy.deepcopy(options)
@@ -129,8 +137,13 @@ def slice_plan(plan, ids, *, scale=1.):
     if options['oversampling'] is not None:result['settings']['samples_per_axis']=options['oversampling']
     padding=options['off_screen_distance']
     if padding is not None:
-        for group in result['groups']:
-            for brush in group['brushes'].values():brush['_projection_padding']=padding*scale
+        for group in groups:
+            if _borrow_groups:
+                group['brushes'] = {slot: dict(brush, _projection_padding=padding*scale)
+                                    for slot, brush in group['brushes'].items()}
+            else:
+                for brush in group['brushes'].values():
+                    brush['_projection_padding'] = padding*scale
     result.pop('viewport_intersection_plan',None)
     raw=dict(plan['raw']); request=dict(raw['request']); raw['request']=request;result['raw']=raw
     for name in ('boundary_aliases','intersection_aliases'):

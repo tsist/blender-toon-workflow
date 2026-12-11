@@ -134,7 +134,7 @@ class SelectionResult:
 
 
 def select_plan(mesh, groups, actuals, runtime_enabled, *, source_categories=('selected', 'smoothing'),
-                include_open=True, visibility='BOTH'):
+                include_open=True, visibility='BOTH', checkpoint=None, _route_selector=None):
     """Adapt compiled/minimal plan rows without copying geometry or brush values.
 
     ``actuals`` is the caller's existing resolved (group, slot) mapping.  This
@@ -149,8 +149,9 @@ def select_plan(mesh, groups, actuals, runtime_enabled, *, source_categories=('s
               for group in groups]
     wires = [WireRecord(row['group'], row['enabled'], row['visible'], row['hidden'])
              for group in groups if (row := group.get('wire_sources')) is not None]
-    return select_routes(mesh, routes, wires, source_categories=source_categories,
-                         include_open=include_open, visibility=visibility)
+    selector = select_routes if _route_selector is None else _route_selector
+    return selector(mesh, routes, wires, source_categories=source_categories,
+                         include_open=include_open, visibility=visibility, checkpoint=checkpoint)
 
 
 def _need(condition: bool, message: str) -> None:
@@ -288,7 +289,7 @@ def _channel_enabled(group: GroupRoute, channel: str) -> bool:
     return group.visible_enabled if channel == 'VISIBLE' else group.hidden_enabled
 
 
-def _validate(mesh: MeshArrays, groups: Sequence[GroupRoute], wires: Sequence[WireRecord]) -> dict[str, WireRecord]:
+def _validate_mesh(mesh: MeshArrays, *, _certified_strings=None):
     edge_count = len(mesh.raw_kinds)
     _integer_array(mesh.raw_kinds, edge_count, 'raw_kinds')
     _need(bool(np.all((mesh.raw_kinds >= 0) & (mesh.raw_kinds <= 4))), 'raw_kinds must remain 0..4')
@@ -299,7 +300,17 @@ def _validate(mesh: MeshArrays, groups: Sequence[GroupRoute], wires: Sequence[Wi
           and mesh.facing.dtype == np.bool_, 'facing must be a boolean polygon array')
     polygon_count = len(mesh.facing)
     _need(len(mesh.face_material_names) == polygon_count, 'material/facing polygon count differs')
-    _need(all(isinstance(name, str) for name in mesh.face_material_names), 'material names must be strings')
+    names = mesh.face_material_names
+    from .material_arrays import uniform
+    if uniform(names):
+        strings = isinstance(names[0], str)
+    elif isinstance(names, np.ndarray) and names.ndim == 1 and names.dtype.kind == 'U':
+        strings = True
+    elif _certified_strings is not None:
+        strings = _certified_strings(names)
+    else:
+        strings = all(isinstance(name, str) for name in names)
+    _need(strings, 'material names must be strings')
     if polygon_count:
         _need(bool(np.all((mesh.faces0 >= 0) & (mesh.faces0 < polygon_count)))
               and bool(np.all((mesh.faces1 >= 0) & (mesh.faces1 < polygon_count))), 'missing polygon')
@@ -311,6 +322,9 @@ def _validate(mesh: MeshArrays, groups: Sequence[GroupRoute], wires: Sequence[Wi
           and mesh.virtual_edges.dtype == np.bool_, 'invalid virtual_edges')
     _need(not bool(np.any(mesh.virtual_edges[:mesh.original_edge_count]))
           and bool(np.all(mesh.virtual_edges[mesh.original_edge_count:])), 'original/virtual prefix mismatch')
+
+
+def _validate_route_plan(mesh: MeshArrays, groups: Sequence[GroupRoute], wires: Sequence[WireRecord]) -> dict[str, WireRecord]:
     ids = [group.id for group in groups]
     _need(len(set(ids)) == len(ids), 'duplicate group ID')
     priorities = [group.priority for group in groups]
@@ -342,9 +356,15 @@ def _validate(mesh: MeshArrays, groups: Sequence[GroupRoute], wires: Sequence[Wi
     return by_group
 
 
+def _validate(mesh: MeshArrays, groups: Sequence[GroupRoute], wires: Sequence[WireRecord], *,
+              _certified_strings=None) -> dict[str, WireRecord]:
+    _validate_mesh(mesh, _certified_strings=_certified_strings)
+    return _validate_route_plan(mesh, groups, wires)
+
+
 def select_routes(mesh: MeshArrays, groups: Sequence[GroupRoute], wires: Sequence[WireRecord], *,
                   source_categories: Sequence[str] = ('selected', 'smoothing'),
-                  include_open: bool = True, visibility: str = 'BOTH') -> SelectionResult | None:
+                  include_open: bool = True, visibility: str = 'BOTH', checkpoint=None) -> SelectionResult | None:
     """Select only when an enabled wire or explicit edge record activates the new path.
 
     Native SpecOn rejection and full alias/source proof are author/compiler work.
@@ -373,17 +393,19 @@ def select_routes(mesh: MeshArrays, groups: Sequence[GroupRoute], wires: Sequenc
     original = np.arange(edge_count) < mesh.original_edge_count
     owner = np.full(edge_count, -1, np.int32)
     sides = np.zeros(edge_count, np.int8)
+    owned_groups = set()
     names = np.asarray(mesh.face_material_names)
     from .selector_bindings import face_membership
     for gi, group in enumerate(groups):
+        if checkpoint is not None:checkpoint()
         whole,faces=face_membership(mesh.name,names,group,mesh.selector_meta)
-        if len(names):
-            m0 = faces[mesh.faces0] & (mesh.counts > 0)
-            m1 = faces[mesh.faces1] & (mesh.counts > 0)
-        else:
-            m0 = m1 = np.zeros(edge_count, bool)
         if whole:
             m0 = m1 = np.ones(edge_count, bool)
+        elif not np.any(faces):
+            continue
+        else:
+            m0 = faces[mesh.faces0] & (mesh.counts > 0)
+            m1 = faces[mesh.faces1] & (mesh.counts > 0)
         record = by_group.get(group.id)
         wire_enabled = record is not None and record.enabled
         profile = edge_profiles.get(gi)
@@ -397,6 +419,9 @@ def select_routes(mesh: MeshArrays, groups: Sequence[GroupRoute], wires: Sequenc
         else:
             eligible = kind_gate > 0
         match = (owner < 0) & (m0 | m1) & eligible
+        if not np.any(match):
+            continue
+        owned_groups.add(gi)
         owner[match] = gi
         prefer1 = (~m0) & m1
         if len(mesh.facing):
@@ -453,7 +478,8 @@ def select_routes(mesh: MeshArrays, groups: Sequence[GroupRoute], wires: Sequenc
                 ))
 
     for gi, group in enumerate(groups):
-        if not group.runtime_enabled:
+        if checkpoint is not None:checkpoint()
+        if gi not in owned_groups or not group.runtime_enabled:
             continue
         profile = edge_profiles.get(gi)
         if profile is not None:

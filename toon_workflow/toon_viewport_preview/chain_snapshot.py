@@ -4,6 +4,8 @@ import copy
 import uuid
 import numpy as np
 
+from .material_arrays import bind_phase_palette
+
 _ARRAYS=('vertices','edges','counts','normals','centers','faces0','faces1',
          'corners0','corners1','triangle_supports','virtual_edges','triangles','triangle_polygons')
 _IX_GROUP_FIELDS=('id','priority','object_ids','material_names','visible_enabled','hidden_enabled','actual_brush')
@@ -11,7 +13,17 @@ _IX_ARRAYS=('world','edges','pair','references','supports','triangles')
 _GROUP_FIELDS=('id','priority','object_ids','material_names','visible_enabled','hidden_enabled',
                'silhouette_enabled','marked_enabled','smoothing_enabled','brush_slots')
 
-def snapshot_steps(geometry, plan, view, mvp, perspective, width, height, scale, settings, bindings, controls):
+def _snapshot_array(value, share):
+    if not share:
+        return np.array(value, copy=True)
+    # Production Geometry replaces detached arrays whenever the evaluated pose
+    # changes. A read-only view keeps the old storage alive through cancellation.
+    frozen = np.asarray(value).view()
+    frozen.flags.writeable = False
+    return frozen
+
+
+def snapshot_steps(geometry, plan, view, mvp, perspective, width, height, scale, settings, bindings, controls, *, scheduler=None, owner=None, share_geometry=False, phase_inputs=None):
     """Call only on the Blender owning thread; yield between independent copies.
 
     No current brush curves/maps/width/color are sent to the phase worker.
@@ -20,7 +32,12 @@ def snapshot_steps(geometry, plan, view, mvp, perspective, width, height, scale,
     frame=dict(view=np.asarray(view,np.float64).copy(),mvp=np.asarray(mvp,np.float64).copy(),
                perspective=bool(perspective),width=int(width),height=int(height))
     from . import object_view
-    object_partition=yield from object_view.prepare_steps(geometry,plan,view,mvp,width,height,perspective,pixel_scale=scale)
+    if phase_inputs is None:
+        object_partition=yield from object_view.prepare_steps(geometry,plan,view,mvp,width,height,perspective,
+                                                            pixel_scale=scale,scheduler=scheduler,owner=owner)
+        world_sources=getattr(geometry,'intersection_sources',None)
+    else:
+        object_partition,world_sources=phase_inputs
     groups=[]
     wire_present=any('wire_sources' in group for group in plan['groups'])
     edge_active=any(group.get('edge_sources',{}).get('enabled') for group in plan['groups'])
@@ -64,11 +81,11 @@ def snapshot_steps(geometry, plan, view, mvp, perspective, width, height, scale,
                 self_intersection=bool(compiled['self_intersection']),policy=str(compiled['policy']))
             if compiled.get('channel_ownership'):intersection['plan']['channel_ownership']=True
             if 'disabled_materials' in compiled:intersection['plan']['disabled_materials']=copy.deepcopy(compiled['disabled_materials'])
-            if hasattr(geometry,'intersection_sources'):
-                source=geometry.intersection_sources
+            if world_sources is not None:
+                source=world_sources
                 intersection['sources']={}
                 for key in _IX_ARRAYS:
-                    intersection['sources'][key]=np.array(source[key],copy=True)
+                    intersection['sources'][key]=_snapshot_array(source[key],share_geometry)
                     yield dict(stage='chain-snapshot-intersection',field=key)
                 declared=source.get('stats',{}).get('topology_endpoints')
                 if declared is not None:intersection['endpoint_count']=int(declared)
@@ -78,9 +95,11 @@ def snapshot_steps(geometry, plan, view, mvp, perspective, width, height, scale,
 
         row=dict(mesh_index=index,name=str(mesh.name),face_offset=int(mesh.face_offset))
         row['holdout']=bool(getattr(mesh,'holdout',False))
-        if hasattr(mesh,'selector_meta'):row['selector_meta']=copy.deepcopy(mesh.selector_meta)
+        if hasattr(mesh,'selector_meta'):
+            row['selector_meta']={key:(_snapshot_array(value,share_geometry) if isinstance(value,np.ndarray)
+                                       else copy.deepcopy(value)) for key,value in mesh.selector_meta.items()}
         for key in (_ARRAYS if boundary_enabled else ('triangles','triangle_polygons')):
-            row[key]=np.array(getattr(mesh,key),copy=True)
+            row[key]=_snapshot_array(getattr(mesh,key),share_geometry)
             yield dict(stage='chain-snapshot',object=mesh.name,field=key)
         if boundary_enabled:
             if wire_present or edge_active:row['original_edge_count']=int(mesh.original_edge_count)
@@ -88,7 +107,11 @@ def snapshot_steps(geometry, plan, view, mvp, perspective, width, height, scale,
                 row['edge_predicates']=object_view.predicates(mesh,index,view,perspective,object_partition)
             row['resolved_kinds']=np.array(mesh.categories(view,perspective),copy=True)
             yield dict(stage='chain-snapshot',object=mesh.name,field='resolved_kinds')
-        row['face_material_names']=np.array(mesh.face_material_names,copy=True)
+        row['face_material_names']=_snapshot_array(mesh.face_material_names,share_geometry)
+        proof = bind_phase_palette(getattr(mesh, '_phase_face_palette', None),
+                                   mesh.face_material_names, row['face_material_names'])
+        if proof is not None:
+            row['_phase_face_palette'] = proof
         yield dict(stage='chain-snapshot',object=mesh.name,field='face_material_names')
         meshes.append(row)
     registry={actual:dict(source_brush_key=row['source_brush_key'],source_detail_key=row['source_detail_key'])

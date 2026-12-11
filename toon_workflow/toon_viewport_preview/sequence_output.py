@@ -87,7 +87,7 @@ def request(output_directory,prefix,frames,extension,context,*,elements=None,mem
         del _jobs[token]
     if len(_jobs)>=20:raise ValueError('等待完成的序列记录过多')
     token=uuid.uuid4().hex
-    work=Path(tempfile.mkdtemp(prefix='.toon-sequence-',dir=directory))
+    work=Path(tempfile.mkdtemp(prefix='.s-',dir=directory))
     root=Path(__file__).resolve().parent
     job=dict(id=token,sequence_id=token,status='QUEUED',mode='SEQUENCE',scene_key=scene_key,
         scene=scene.name,view_layer=layer.name,work_directory=str(work),output_directory=str(directory),
@@ -105,7 +105,7 @@ def request(output_directory,prefix,frames,extension,context,*,elements=None,mem
             raise RuntimeError('无法建立序列场景副本')
         if bpy.data.filepath!=current_path or scene.frame_current!=current_frame or scene.frame_subframe!=current_subframe:
             raise RuntimeError('建立序列副本改变了当前文件或帧')
-        package_files={p.relative_to(root).as_posix():protocol.digest(p) for p in root.rglob('*.py') if '__pycache__' not in p.parts}
+        package_files={p.relative_to(root).as_posix():protocol.digest(p) for p in root.rglob('*') if '__pycache__' not in p.parts and p.is_file() and (p.suffix=='.py' or p.name in ('_candidate_runtime.json', 'toon_outline_core.dll'))}
         snapshot_sha=protocol.digest(work/'scene.blend')
         data=dict(scene=scene.name,view_layer=layer.name,source_engine=scene.render.engine,
             extension=suffix,package_root=str(root),package_files=package_files,snapshot_sha256=snapshot_sha,

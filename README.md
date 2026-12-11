@@ -1,15 +1,11 @@
 # Toon Workflow
 
-Blender add-on for cel shading, editable line rendering, and compound EEVEE output. Version **0.52.1** is the initial public source release. The installable ZIP contains project-authored Python source and configuration only. Example characters, project files, textures, and art references are omitted.
+Toon Workflow provides cel shading, editable outline rendering, and layered output for Blender. Version 1.0.1 includes a Windows x64 native outline core for Blender 5.3.0 build `02f0899d78e3`, plus the Python and Vulkan runtime. The [native sources and build instructions](native/toon_outline_core/README.md) are included.
 
-## Install
+Build an extension ZIP with `python build.py toon_workflow-1.0.1.zip`. In Blender, use **Preferences → Extensions → Install from Disk**. The build verifies every distribution file against `toon_workflow/bundle.json`.
 
-In Blender 5.3.0, choose **Edit → Preferences → Add-ons → Install from Disk** and enable **三渲二 · Toon Workflow**. The release was tested on Windows x64 build `02f0899d78e3` with a separate profile. Open a saved copy when using the upgrade action on an existing project.
+For the command-line workflow, use the matching [blenderctl checkout](https://github.com/tsist/blenderctl) and set `BLENDERCTL_TOON_BUNDLE` to the absolute path of this checkout's `toon_workflow` directory. The CLI checks the public bundle hash before use. The Windows x64 native library is included, and the public bundle has its own fingerprint.
 
-Rebuild the release ZIP locally with `python build.py toon_workflow-0.52.1.zip`. The build verifies each source file against the package manifest.
+On Linux x86_64, the [protected workbench](linux_staging/workbench/README.md) can inspect a saved scene's Toon author settings, author CEL materials and export CPU outline geometry on the pinned Blender 5.3.0 build.
 
-The technical qualification covers installation, cold startup, upgrade-copy and reopen, plus Beauty, Line and Combined from a generated fixture. The optional `toon_workflow_cli_v1` adapter uses an external compatible blenderctl core with explicit installation identity. The installable UI package can register without that optional host runner. Character style tuning and interactive Vulkan line output have separate qualification.
-
-The source and embedded line modules are released under GPL-3.0-or-later. See the retained licence and line-engine attribution notices.
-
-On Linux, the optional CLI adapter supports read-only `toon-workflow inspect` of a saved, self-contained source with no declared external resources or OS resource budget. Select the shared CLI checkout's `tools/blenderctl` directory (verified with [blenderctl Linux static-workflow PR #9](https://github.com/tsist/blenderctl/pull/9)), or another compatible core providing `LinuxFileGuard`, `LinuxGuardMonitor`, and `check_all_guards` through `TOON_WORKFLOW_CLI_CORE_ROOT`. Implementation, source and job outputs must live on filesystems admitted by that guard. This qualification does not cover state inspection, rendering, edits, recovery, or the interactive UI. To check a deployment with Blender 5.3, run `python tests/linux_source_inspect.py /path/to/blender /path/to/core /tmp/new-private-test-directory`.
+See the [companion skill](skills/blender-toon-workflow/SKILL.md). The source is licensed under GPL-3.0-or-later. The release includes default style presets and interface artwork.

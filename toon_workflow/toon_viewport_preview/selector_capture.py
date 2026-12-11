@@ -2,8 +2,8 @@
 """Owning-thread capture of object/library, collection ancestry and material IDs."""
 import os
 import bpy
-import numpy as np
 from .selector_bindings import key
+from .material_arrays import names_for_faces
 
 def reference(block):
     block=block.original
@@ -29,4 +29,4 @@ class Context:
         palette=[key(reference(material)) if material is not None else '' for material in materials]
         return dict(objects=[key(reference(source)) for source in objects],
             collections=sorted(key(reference(collection)) for collection in collections),
-            materials=np.asarray([palette[i] if 0<=i<len(palette) else '' for i in face_material],dtype=str))
+            materials=names_for_faces(palette, face_material, str, immutable=True))

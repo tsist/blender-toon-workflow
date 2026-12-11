@@ -1,0 +1,22 @@
+{
+  "license": "GPL-3.0-or-later",
+  "runtime": "Windows AMD64 optional ctypes ABI 1",
+  "build": "MSVC x64 /std:c++17 /O2 /fp:strict /MT /LD /Brepro",
+  "source": "New routed numeric kernels implement the ordered frozen 55 source routes, strokes and Object fragments.",
+  "attribution": [
+    "native_chain.py and native_chain.cpp bundled typed ABI",
+    "_object_core/compact_projected.py and .cpp ordered CSR conventions",
+    "source_alpha_columns.py unchanged Source Alpha row ownership",
+    "private frozen 55 FaceMaterialTypes validation from paint-profile-55/overlay/route_materials55.py"
+  ],
+  "sha256": {
+    "strokes.py": "ef91648b6068b2b3c83eaf52a68f41be539b9c874cdd9ed776f3fe17363b15f4",
+    "source_routes.py": "c145b27dab39554edc92640061e8c48566cbe8876a10cad20ba9099feeebf919",
+    "object_fragments.py": "8f8c4e9ad6ef41701ee6c800f99503fcc9e2c6f5f27e91e19a5d7dda67ba9d2f",
+    "intersection_strokes.py": "09af1891fa93c4480c25df35efd9a1793c5f37e4c987e19956426bac2fcb7832",
+    "native_routed.py": "644f2b64d068b37f6cef8a7dbc56eba95e638a2e40fc7de64a0dd80e22483c81",
+    "_native_routed/routed.cpp": "ca0a2a7d303537e5a75c303b97825e7f9dded609cb323749730f80faf44335cd",
+    "_native_routed/routed_win_amd64.dll": "69bda68457fe44021ea05d0a4d48a522fe5ba1c19e8889a98eb95cf196586672",
+    "_native_routed/LICENSE": "0b383d5a63da644f628d99c33976ea6487ed89aaa59f0b3257992deac1171e6b"
+  }
+}

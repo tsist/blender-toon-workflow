@@ -7,13 +7,16 @@ toon.run contract or a replacement for the planned dedicated interface.
 """
 import hashlib
 import importlib
+import importlib.util
 import json
 from pathlib import Path
 import shutil
 import sys
 
 IMPLEMENTATION_FILES = ('__init__.py', 'runtime_compat.py', 'band_boundary.py','band_boundary_witness.py','render_capture.py','shot_regions.py',
-                        'lighting_53.py', 'lighting_53_ui.py',
+                        'lighting_53.py', 'lighting_53_ui.py', 'directional_face_53.py', 'native_surface_witness.py',
+                        'eye_through_53.py', 'eye_through_ui.py',
+                        'preset_library_53.py', 'preset_library_ui.py',
                         'line_optics.py','media_render.py','media_render_ui.py','style_family_v2.py',
                         'joint_sampling.py', 'joint_line_adapter.py', 'pixel_coverage.py', 'line_material_colors.py', 'line_material_ui.py', 'line_image_source.py', 'line_image_affine.py',
                         'joint_render.py', 'camera_correction.py', 'joint_extension.py',
@@ -31,7 +34,7 @@ IMPLEMENTATION_FILES = ('__init__.py', 'runtime_compat.py', 'band_boundary.py','
                         'finish_nodes.py', 'finish_animation.py', 'finish_core.py', 'finish_ui.py', 'finish_witness.py', 'finish_band.py', 'finish_band_mask.py', 'materials.py', 'templates.py', 'contract.py', 'backend.py')
 
 
-def code_inventory(tools):
+def _legacy_code_inventory(tools):
     paths = [*(tools/'toon_workflow_addon'/name for name in IMPLEMENTATION_FILES),
              *(p for p in (tools/'toon_viewport_preview').rglob('*.py')
                if '__pycache__' not in p.parts)]
@@ -40,6 +43,42 @@ def code_inventory(tools):
     if (tools/'bundle.json').is_file():
         paths.extend((tools/'__init__.py', tools/'bundle.json'))
     return {p.relative_to(tools).as_posix():digest(p) for p in paths}
+
+
+def _closure(tools):
+    if __package__ and '.' in __package__:
+        return importlib.import_module(__package__.rsplit('.', 1)[0]+'._bundle_closure')
+    # extension.run executes the pinned entry file independently of its package.
+    path = tools/'_bundle_closure.py'
+    spec = importlib.util.spec_from_file_location('_toon_owned_bundle_closure', path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def code_inventory(tools):
+    members = _closure(tools).bundle_members(tools)
+    return {'bundle.json': members['bundle.json']}
+
+
+def implementation_members(tools, supplied, *, stack=None):
+    # The public payload stays a finite relative-path -> hash object. The
+    # expanded members are internal to the worker and never user resources.
+    import re
+    if (type(supplied) is not dict or not 1 <= len(supplied) <= 256
+            or type(supplied.get('bundle.json')) is not str
+            or re.fullmatch('[0-9a-f]{64}', supplied['bundle.json']) is None):
+        raise ValueError('Invalid Toon workflow implementation inventory')
+    bundle = _closure(tools)
+    expected = supplied['bundle.json']
+    if stack is None:
+        members = bundle.bundle_members(tools, expected)
+    else:
+        from filesystem import FileGuard
+        members = bundle.hold_bundle(tools, stack, expected, file_guard=FileGuard)
+    if len(supplied) > 1 and supplied != _legacy_code_inventory(tools):
+        raise ValueError('Toon workflow implementation inventory changed')
+    return members
 
 
 def digest(path):
@@ -62,7 +101,6 @@ def _domain_package():
 
 
 def run(params, job):
-    import bpy
     tools = Path(__file__).resolve().parent.parent
     sys.dont_write_bytecode = True
     if type(params) is not dict or params.get('mode') not in {'frame', 'sequence'}:
@@ -76,27 +114,14 @@ def run(params, job):
     source = Path(params['source']['file'])
     if not source.is_absolute() or digest(source) != params['source']['expected_sha256']:
         raise ValueError('Joint source fingerprint differs')
-    # The pinned entry script establishes the entire dependency inventory
-    # with stdlib reads before executing any other product module.
-    actual = code_inventory(tools)
-    if actual != params['implementation']:
-        raise ValueError('Joint implementation inventory changed')
-    # Implementation files are a separate fixed domain inventory, not user
-    # scene resources. Hold every source with the public runner's existing
-    # guard; retain the public resource-list bound for actual source/assets.
     from contextlib import ExitStack
-    from filesystem import FileGuard
-    if len(actual) > 256:
-        raise ValueError('Joint implementation exceeds its fixed inventory bound')
+    actual = params['implementation']
     with ExitStack() as stack:
-        for name, sha in actual.items():
-            guard = stack.enter_context(FileGuard(tools/name))
-            if guard.sha256() != sha:
-                raise ValueError('Joint source changed before acquiring its guard')
-        return _execute(params, job, tools, source, actual)
+        members = implementation_members(tools, actual, stack=stack)
+        return _execute(params, job, tools, source, actual, members)
 
 
-def _execute(params, job, tools, source, actual):
+def _execute(params, job, tools, source, actual, members):
     import bpy
     resources = {}
     for row in params['resources']:
@@ -153,7 +178,7 @@ def _execute(params, job, tools, source, actual):
         preview = job/'joint-output/Combined.png'
         author = job/'joint-output/author.blend'
         source_unchanged = report['source']['unchanged']
-    if any(digest(tools/name) != sha for name, sha in actual.items()):
+    if any(digest(tools/name) != sha for name, sha in members.items()):
         raise ValueError('Implementation changed during joint rendering')
     report['implementation'] = actual
     report['resources'] = params['resources']

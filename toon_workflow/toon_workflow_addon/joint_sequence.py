@@ -61,14 +61,13 @@ def _reference(path):
     return dict(path=str(path), sha256=_digest(path))
 
 
-def _inventory():
-    from .joint_extension import code_inventory
+def _inventory(expected=None):
+    from .joint_extension import code_inventory, implementation_members
     tools = Path(__file__).resolve().parent.parent
-    rows = code_inventory(tools)
-    for name in ('joint_sequence.py', 'joint_inspect.py'):
-        path = Path(__file__).with_name(name)
-        rows[path.relative_to(tools).as_posix()] = _digest(path)
-    return rows
+    if expected is None:
+        return code_inventory(tools)
+    implementation_members(tools, expected)
+    return expected
 
 
 def _options(renderer, render_options):
@@ -79,6 +78,7 @@ def _options(renderer, render_options):
     parameters = _inspect.signature(renderer).parameters
     allowed = {name for name, parameter in parameters.items()
                if parameter.kind == parameter.KEYWORD_ONLY
+               and not name.startswith('_')
                and name not in {'samples_per_axis', 'memory_budget_bytes', 'progress'}}
     if set(render_options) - allowed:
         raise ValueError('Unsupported sequence render_options: ' +
@@ -164,9 +164,7 @@ def render_sequence(source_path, scene_name, view_layer_name, output_directory,
     source_ref = dict(file=str(source), sha256=_digest(source))
     if expected_source_sha256 is not None and source_ref['sha256'] != expected_source_sha256:
         raise ValueError('Sequence source fingerprint differs')
-    actual_implementation = _inventory()
-    if implementation is not None and implementation != actual_implementation:
-        raise ValueError('Sequence implementation inventory differs')
+    actual_implementation = _inventory(implementation)
     settings = dict(profile=profile, source=source_ref, scene=scene_name,
         blender=dict(version=bpy.app.version_string, build_hash=bpy.app.build_hash.decode()),
         view_layer=view_layer_name, times=normalized, samples_per_axis=samples_per_axis,
@@ -182,17 +180,24 @@ def render_sequence(source_path, scene_name, view_layer_name, output_directory,
     _write_new(root/'request.json', settings)
     completed = []
     progress = progress or (lambda *args, **kwargs: None)
+    connectivity_cache = None
     try:
         if reuse_from is not None:
             from .joint_recovery import copy_completed_frames
             completed = copy_completed_frames(reuse_from, root, settings)
         reused_frames = len(completed)
+        if len(normalized) - reused_frames >= 2:
+            # Retain only owned topology arrays through open_mainfile. Every
+            # capture compares the current RENDER topology before using them.
+            connectivity_cache = joint_render.pencil('_mesh_topology').ConnectivityCache.for_render_sequence()
+        internal = {'_connectivity_cache': connectivity_cache} if connectivity_cache is not None else {}
         for index, requested in enumerate(normalized):
             if index < reused_frames:
                 progress('REUSED_FRAME', index=index, total=len(normalized), time=requested)
                 continue
-            if _digest(source) != source_ref['sha256'] or _inventory() != actual_implementation:
-                raise ValueError('Sequence source or implementation changed before fresh open')
+            if _digest(source) != source_ref['sha256']:
+                raise ValueError('Sequence source changed before fresh open')
+            _inventory(actual_implementation)
             if bpy.ops.wm.open_mainfile(filepath=str(source), load_ui=False, use_scripts=False) != {'FINISHED'}:
                 raise RuntimeError('Fresh sequence source open did not finish')
             scene = bpy.data.scenes[scene_name]
@@ -230,7 +235,7 @@ def render_sequence(source_path, scene_name, view_layer_name, output_directory,
                              render_stage=stage, detail=detail)
                 report = joint_render.render(scene, layer, frame_root/'joint-output',
                     samples_per_axis=samples_per_axis, memory_budget_bytes=memory_budget_bytes,
-                    progress=frame_progress, **options)
+                    progress=frame_progress, **options, **internal)
             _joint_time_camera(report, requested, camera_name, source_ref)
             _joint_settings(report, settings)
             report_path = frame_root/'joint-output'/'report.json'
@@ -239,8 +244,9 @@ def render_sequence(source_path, scene_name, view_layer_name, output_directory,
             checked = joint_inspect.inspect(report_path)
             if checked.get('status') != 'pass':
                 raise ValueError('Joint output did not pass integrity inspection')
-            if _digest(source) != source_ref['sha256'] or _inventory() != actual_implementation:
-                raise ValueError('Sequence source or implementation changed during frame rendering')
+            if _digest(source) != source_ref['sha256']:
+                raise ValueError('Sequence source changed during frame rendering')
+            _inventory(actual_implementation)
             frame_report = dict(schema='toon-sequence-frame-report.v1', profile=profile,
                 experimental=True, status='completed', index=index, time=requested,
                 camera=camera_name, source=source_ref, settings_sha256=fingerprint,
@@ -270,6 +276,9 @@ def render_sequence(source_path, scene_name, view_layer_name, output_directory,
             completed_frames=len(completed), requested_frames=len(normalized),
             settings_sha256=fingerprint, error_type=type(error).__name__, error=str(error)))
         raise
+    finally:
+        if connectivity_cache is not None:
+            connectivity_cache.clear()
 
 
 def _read(path):

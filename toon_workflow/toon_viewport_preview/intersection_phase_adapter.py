@@ -29,7 +29,7 @@ import numbers
 import struct
 
 import numpy as np
-from ._support.chain_policy import plan_style_chains
+from ._support.chain_policy import _linked_phase_spans, plan_style_chains
 from .intersection_gap_linker import MAX_GAP_PX, PROFILE as GAP_PROFILE, link_declared_topology
 
 
@@ -162,6 +162,16 @@ def _source_id(group_id, actual_brush_id, channel, mesh_pair, endpoint_ids):
             list(endpoint_ids),
         ]
     )
+
+
+def _source_id_prefix(group_id, actual_brush_id, channel, mesh_pair):
+    # The domain prefix is identical for all sources in this mesh pair. Keep
+    # the exact v1 bytes, including escaping, and hash only the endpoint suffix.
+    prefix = json.dumps(
+        ["toon.viewport-intersection-source-id.v1", group_id, actual_brush_id, channel, mesh_pair],
+        ensure_ascii=False, separators=(",", ":"),
+    )
+    return hashlib.sha256(prefix[:-1].encode("utf-8") + b",")
 
 
 def _xy_copy(xy):
@@ -389,7 +399,7 @@ def _chain_id(domain, steps, closed, seam_node):
     return "chain-" + _digest([domain, steps, closed, seam_node])
 
 
-def _build_declared_topology(sources, *, candidate_budget, cooperation):
+def _build_declared_topology(sources, *, candidate_budget, cooperation, source_lengths=None):
     """Extract degree-two chains from exact endpoint IDs; no coordinate topology."""
     _need(type(sources) is list, "topology sources must be a list")
     _need(len(sources) <= MAX_CANONICAL_SOURCES, "canonical source count limit exceeded")
@@ -398,41 +408,37 @@ def _build_declared_topology(sources, *, candidate_budget, cooperation):
     lengths = []
     for index, source in enumerate(sources):
         cooperation("topology_sources")
-        _need(
-            type(source) is dict and set(source) == _SOURCE_FIELDS,
-            "source must have exactly five fields",
-        )
-        sid = _identifier(source["source_id"], "source_id")
-        domain = _identifier(source["domain"], "domain")
-        _need(sid not in rows, "duplicate canonical source_id")
-        endpoints = source["endpoint_ids"]
-        _need(type(endpoints) is list and len(endpoints) == 2, "two endpoint IDs required")
-        endpoints = [_integer(value, "endpoint ID", minimum=0) for value in endpoints]
-        _need(
-            endpoints[0] != endpoints[1],
-            "a topology source cannot have identical endpoint IDs",
-        )
-        _need(
-            endpoints[0] < endpoints[1],
-            "topology endpoint_ids must be in canonical ascending order",
-        )
-        xy = source["xy"]
-        _need(type(xy) is list and len(xy) == 2, "two projected points required")
-        points = []
-        for point in xy:
-            _need(type(point) is list and len(point) == 2, "2D point required")
-            points.append(
-                (
-                    _finite_number(point[0], "projected x"),
-                    _finite_number(point[1], "projected y"),
-                )
-            )
-        w = source["w"]
-        _need(type(w) is list and len(w) == 2, "two w values required")
-        weights = [_finite_number(value, "projected w") for value in w]
-        _need(all(value > 0 for value in weights), "topology w values must be positive")
-        length = math.hypot(points[1][0] - points[0][0], points[1][1] - points[0][1])
-        _need(math.isfinite(length), "canonical source length is outside binary64 range")
+        if source_lengths is not None:
+            # Internal callers already checked shape, endpoints, domain and
+            # projection, and wrote each representative using Python floats.
+            sid = source["source_id"]
+            domain = source["domain"]
+            endpoints = source["endpoint_ids"]
+            points = source["xy"]
+            weights = source["w"]
+            length = source_lengths[sid]
+        else:
+            _need(type(source) is dict and set(source) == _SOURCE_FIELDS, "source must have exactly five fields")
+            sid = _identifier(source["source_id"], "source_id")
+            domain = _identifier(source["domain"], "domain")
+            _need(sid not in rows, "duplicate canonical source_id")
+            endpoints = source["endpoint_ids"]
+            _need(type(endpoints) is list and len(endpoints) == 2, "two endpoint IDs required")
+            endpoints = [_integer(value, "endpoint ID", minimum=0) for value in endpoints]
+            _need(endpoints[0] != endpoints[1], "a topology source cannot have identical endpoint IDs")
+            _need(endpoints[0] < endpoints[1], "topology endpoint_ids must be in canonical ascending order")
+            xy = source["xy"]
+            _need(type(xy) is list and len(xy) == 2, "two projected points required")
+            points = []
+            for point in xy:
+                _need(type(point) is list and len(point) == 2, "2D point required")
+                points.append((_finite_number(point[0], "projected x"), _finite_number(point[1], "projected y")))
+            w = source["w"]
+            _need(type(w) is list and len(w) == 2, "two w values required")
+            weights = [_finite_number(value, "projected w") for value in w]
+            _need(all(value > 0 for value in weights), "topology w values must be positive")
+            length = math.hypot(points[1][0] - points[0][0], points[1][1] - points[0][1])
+            _need(math.isfinite(length), "canonical source length is outside binary64 range")
         lengths.append(length)
         rows[sid] = {
             "source_id": sid,
@@ -583,117 +589,11 @@ def _build_declared_topology(sources, *, candidate_budget, cooperation):
     }
 
 
-def adapt_intersection_phase(
-    data,
-    *,
-    group_id,
-    actual_brush_id,
-    channel,
-    full_mvp,
-    width,
-    height,
-    mesh_count,
-    policy,
-    max_gap_px,
-    candidate_budget=1_000_000,
-    endpoint_count=None,
-    mesh_triangle_counts=None,
-    checkpoint=None,
-    include_arc=False,
-):
-    """Return original-instance phase/active plus canonical, topology and policy proof.
-
-    Required ``data`` keys are ``world`` (N,2,3), ``edges`` (N,2) exact
-    endpoint IDs, ``pair`` (N,2) nonnegative global triangle indices,
-    ``references`` (N,2,2) as ``[mesh_index, local_triangle_index]`` per support
-    side, and ``supports`` with N rows.  Domain mesh pairs come only from
-    ``references``.  With explicit ``mesh_triangle_counts``, ``pair`` is also
-    checked against ``prefix[mesh] + local_triangle``.  Extra soup keys are
-    ignored and never modified.
-
-    ``group_id``, ``actual_brush_id`` and ``channel`` are completed caller
-    selections.  ``full_mvp`` is the full world-to-clip matrix and ``width`` /
-    ``height`` are the final bottom-left pixel dimensions.  Positive clip w is
-    required.  ``policy`` and ``max_gap_px`` are explicit. Policy v1 still accepts
-    only ``link_length_px=0``. Independent ``max_gap_px`` is bounded to 0..65536
-    screen pixels. Zero preserves the frozen complete return; positive values
-    add a separately named conservative degree-one gap phase-link stage.
-
-    Topology is the exact undirected endpoint-ID graph declared by ``edges``,
-    isolated by the canonical mesh-pair domain.  Degree-two chains are extracted
-    directly within each domain; an equal integer endpoint ID in different
-    mesh-pair domains is not connected.  The public single-position
-    ``build_chains`` API is not called.  The same canonical endpoint pair in two
-    mesh-pair domains remains in those separate domains rather than being
-    merged or rejected.  Shared topology endpoint samples may differ in the last
-    binary64 pixel bits: each canonical source uses one deterministic original
-    sample, all other samples and their original geometry remain untouched, and
-    the numeric spread is reported in ``shared_endpoint_diagnostics`` /
-    ``duplicate_sample_diagnostics``.
-
-    The result contains ``phase`` (N,2) in original data order, ``active`` (N,)
-    bool, ``canonical_ids`` (N,), ``canonical_map`` keyed by capture-local
-    canonical ID, the full ``topology`` evidence, the full v1 ``policy_plan``,
-    and the two geometry diagnostics.  Duplicate instances share one canonical
-    topology source/length, but their original order and reversed phase
-    direction are retained.  No coordinate is averaged, welded, snapped, or
-    used to infer the declared topology. Any malformed or contradictory domain/index,
-    nonfinite geometry, nonpositive w, exhausted budget or cancellation rejects
-    the whole call without returning partial output.
-    """
-    _need(type(include_arc) is bool, 'include_arc must be a boolean')
-    cooperation = _Cooperation(checkpoint)
-    cooperation("start", force=True)
-    _need(type(data) is dict, "data must be a dict")
-    missing = [
-        key
-        for key in ("world", "edges", "pair", "references", "supports")
-        if key not in data
-    ]
-    _need(not missing, "data is missing required source arrays: " + ", ".join(missing))
-
-    group_id = _identifier(group_id, "group_id")
-    actual_brush_id = _identifier(actual_brush_id, "actual_brush_id")
-    channel = _identifier(channel, "channel")
-    width = _positive_pixels(width, "width")
-    height = _positive_pixels(height, "height")
-    mesh_count = _positive_pixels(mesh_count, "mesh_count")
-    candidate_budget = _check_candidate_budget(candidate_budget)
-    policy = _checked_policy_header(policy, max_gap_px)
-    gap_radius = _finite_number(max_gap_px, "max_gap_px")
-
-    try:
-        world_shape = np.shape(data["world"])
-    except (TypeError, ValueError) as exc:
-        raise ValueError("world must have shape (N,2,3)") from exc
-    _need(
-        len(world_shape) == 3 and world_shape[1:] == (2, 3),
-        "world must have shape (N,2,3)",
-    )
-    count = world_shape[0]
-    _need(count <= MAX_INSTANCES, "input support instance count limit exceeded")
-    world = _float_array(data["world"], world_shape, "world")
-    edges = _integer_array(data["edges"], (count, 2), "edges")
-    pair = _integer_array(data["pair"], (count, 2), "pair")
-    references = _integer_array(data["references"], (count, 2, 2), "references")
-    try:
-        supports = np.asarray(data["supports"])
-    except (TypeError, ValueError) as exc:
-        raise ValueError("supports must expose one row per source instance") from exc
-    _need(supports.shape == (count, 2), "supports must have shape (N,2)")
-    if endpoint_count is not None:
-        endpoint_count = _integer(endpoint_count, "endpoint_count", minimum=0)
-        _need(
-            bool((edges < endpoint_count).all()),
-            "endpoint ID is outside endpoint_count",
-        )
-    full_mvp = _float_array(full_mvp, (4, 4), "full_mvp")
-    mesh_pair = _validate_mesh_references(
-        pair, references, mesh_count, mesh_triangle_counts
-    )
-    xy, weights = _project(world, full_mvp, width, height)
-
+def _audited_sources(world, edges, pair, references, mesh_pair, xy, weights, group_id,
+                     actual_brush_id, channel, cooperation, _phase_only):
+    count = len(edges)
     canonical = {}
+    domains = {}
     endpoint_samples = {}
     instance_to_canonical = [None] * count
     instance_forward = [False] * count
@@ -717,17 +617,14 @@ def adapt_intersection_phase(
         if not forward:
             canonical_xy.reverse()
             canonical_w.reverse()
-        domain = _domain(group_id, actual_brush_id, channel, mesh_pair[index])
-        sid = _source_id(
-            group_id,
-            actual_brush_id,
-            channel,
-            mesh_pair[index],
-            endpoint_ids,
-        )
+        mesh_ids = tuple(map(int, mesh_pair[index]))
+        domain = domains.get(mesh_ids)
+        if domain is None:
+            domain = domains[mesh_ids] = _domain(group_id, actual_brush_id, channel, mesh_ids)
         key = (domain, endpoint_ids)
         record = canonical.get(key)
         if record is None:
+            sid = _source_id(group_id, actual_brush_id, channel, mesh_ids, endpoint_ids)
             record = {
                 "source_id": sid,
                 "domain": domain,
@@ -740,13 +637,15 @@ def adapt_intersection_phase(
                 index,
                 canonical_xy,
                 canonical_w,
-                _sample_key(
+                None if _phase_only else _sample_key(
                     index, canonical_xy, canonical_w, world, references, pair
                 ),
             )
         )
-        instance_to_canonical[index] = sid
+        instance_to_canonical[index] = record["source_id"]
         instance_forward[index] = forward
+        if _phase_only:
+            continue
 
         # Geometry is diagnostic only.  Exact endpoint IDs, not pixels or a
         # tolerance, establish topology.  Last-bit projection differences are
@@ -822,7 +721,7 @@ def adapt_intersection_phase(
                 "max_abs_delta_w": float(delta_w),
             }
     _need(
-        sum(stats["count"] for stats in endpoint_samples.values()) == 2 * count,
+        _phase_only or sum(stats["count"] for stats in endpoint_samples.values()) == 2 * count,
         "shared-endpoint diagnostic lost an endpoint sample",
     )
     shared_endpoint_diagnostics = {
@@ -847,28 +746,36 @@ def adapt_intersection_phase(
     topology_sources = []
     canonical_map = {}
     duplicate_sample_diagnostics = []
+    duplicate_canonical_count = 0
     for key in sorted(canonical):
         cooperation("canonical_records")
         record = canonical[key]
         samples = record["samples"]
+        duplicate_canonical_count += int(len(samples) > 1)
+        if _phase_only and len(samples) > 1:
+            samples = [(i, coords, w, _sample_key(i, coords, w, world, references, pair))
+                       for i, coords, w, _ in samples]
         representative = min(samples, key=lambda sample: (sample[3], sample[0]))
-        ordered_samples = sorted(samples, key=lambda sample: sample[0])
         representative_index = representative[0]
         representative_xy = representative[1]
         representative_w = representative[2]
-        representative_sample_sha256 = _digest(
-            ["representative-sample.v2", representative[3]]
-        )
         length = math.hypot(
             representative_xy[1][0] - representative_xy[0][0],
             representative_xy[1][1] - representative_xy[0][1],
         )
         _need(math.isfinite(length), "canonical source length is not finite")
+        topology_sources.append(dict(source_id=record["source_id"], endpoint_ids=list(record["endpoint_ids"]),
+                                     xy=_xy_copy(representative_xy), w=list(representative_w), domain=record["domain"]))
+        if _phase_only:
+            canonical_map[record["source_id"]] = {"length_px": float(length)}
+            continue
+        representative_sample_sha256 = _digest(["representative-sample.v2", representative[3]])
+        ordered_samples = samples  # appended in original instance order
         max_duplicate_xy = 0.0
         max_duplicate_w = 0.0
         pairwise_xy = 0.0
         pairwise_w = 0.0
-        for endpoint in (0, 1):
+        for endpoint in ((0, 1) if len(samples) > 1 else ()):
             xs = [sample[1][endpoint][0] for sample in samples]
             ys = [sample[1][endpoint][1] for sample in samples]
             ws = [sample[2][endpoint] for sample in samples]
@@ -879,7 +786,7 @@ def adapt_intersection_phase(
             )
             pairwise_w = max(pairwise_w, max(ws) - min(ws))
         sample_rows = []
-        for sample_index, sample_xy, sample_w, _sample_key_value in ordered_samples:
+        for sample_index, sample_xy, sample_w, _sample_key_value in (ordered_samples if len(samples) > 1 else ()):
             delta_xy = _xy_delta(sample_xy, representative_xy)
             delta_w = _w_delta(sample_w, representative_w)
             max_duplicate_xy = max(max_duplicate_xy, delta_xy)
@@ -916,14 +823,6 @@ def adapt_intersection_phase(
                     "samples": sample_rows,
                 }
             )
-        source = {
-            "source_id": record["source_id"],
-            "endpoint_ids": list(record["endpoint_ids"]),
-            "xy": _xy_copy(representative_xy),
-            "w": [float(representative_w[0]), float(representative_w[1])],
-            "domain": record["domain"],
-        }
-        topology_sources.append(source)
         canonical_map[record["source_id"]] = {
             "domain": record["domain"],
             "endpoint_ids": list(record["endpoint_ids"]),
@@ -941,74 +840,269 @@ def adapt_intersection_phase(
             "max_abs_pairwise_delta_w": float(pairwise_w),
             "source_u": [0.0, 1.0],
         }
+    return (topology_sources, canonical_map, instance_to_canonical, instance_forward,
+            duplicate_canonical_count, shared_endpoint_diagnostics, duplicate_sample_diagnostics)
+
+
+def _drawing_sources(world, edges, pair, references, mesh_pair, xy, weights, group_id,
+                     actual_brush_id, channel, cooperation):
+    """Index instances by mesh domain and unordered endpoint IDs, retaining exact sample selection."""
+    count = len(edges)
+    forward = edges[:, 0] < edges[:, 1]
+    if not count:
+        return [], {}, np.empty(0, dtype=np.intp), forward, 0
+    cooperation("canonical_instances", force=True)
+    mesh_keys, mesh_inverse = np.unique(mesh_pair, axis=0, return_inverse=True)
+    mesh_inverse = mesh_inverse.reshape(-1)
+    mesh_keys = mesh_keys.tolist()
+    domains = [_domain(group_id, actual_brush_id, channel, key) for key in mesh_keys]
+    # The original sorted dictionary keys use lexical domain order, including multi-digit mesh IDs.
+    domain_rank = np.empty(len(domains), dtype=np.intp)
+    domain_rank[sorted(range(len(domains)), key=domains.__getitem__)] = np.arange(len(domains))
+    endpoints = np.sort(edges, axis=1)
+    order = np.lexsort((endpoints[:, 1], endpoints[:, 0], domain_rank[mesh_inverse]))
+    ordered_ends = endpoints[order]
+    ordered_mesh = mesh_inverse[order]
+    starts = np.r_[0, np.flatnonzero((ordered_mesh[1:] != ordered_mesh[:-1]) |
+                                      np.any(ordered_ends[1:] != ordered_ends[:-1], axis=1)) + 1]
+    sizes = np.diff(np.r_[starts, count])
+    _need(len(starts) <= MAX_CANONICAL_SOURCES, "canonical source count limit exceeded")
+    indices = np.empty(count, dtype=np.intp)
+    indices[order] = np.repeat(np.arange(len(starts)), sizes)
+    representatives = order[starts].copy()
+    duplicate_rows = np.flatnonzero(sizes > 1)
+
+    def sample_order(index):
+        cooperation("duplicate_samples")
+        orientation = 1 if forward[index] else -1
+        return (_sample_key(index, xy[index, ::orientation].tolist(), weights[index, ::orientation].tolist(),
+                            world, references, pair), index)
+
+    for row in duplicate_rows:
+        start = starts[row]
+        representatives[row] = min(order[start:start + sizes[row]], key=sample_order)
+
+    sources = []
+    lengths = {}
+    seeds = [_source_id_prefix(group_id, actual_brush_id, channel, key) for key in mesh_keys]
+    # Materialize only the representative geometry expected by the downstream topology policy.
+    for first in range(0, len(starts), 256):
+        cooperation("canonical_records", force=True)
+        reps = representatives[first:first + 256]
+        positions, clip_w = xy[reps], weights[reps]
+        reverse = ~forward[reps]
+        positions[reverse] = positions[reverse, ::-1]
+        clip_w[reverse] = clip_w[reverse, ::-1]
+        for ends, mesh, points, w in zip(endpoints[reps].tolist(), mesh_inverse[reps].tolist(),
+                                         positions.tolist(), clip_w.tolist()):
+            digest = seeds[mesh].copy()
+            digest.update(f"[{ends[0]},{ends[1]}]]".encode("ascii"))
+            sid = "intersection-source-" + digest.hexdigest()
+            length = math.hypot(points[1][0] - points[0][0], points[1][1] - points[0][1])
+            _need(math.isfinite(length), "canonical source length is not finite")
+            lengths[sid] = length
+            sources.append(dict(source_id=sid, endpoint_ids=ends, xy=points, w=w, domain=domains[mesh]))
+    _need(len(lengths) == len(sources), "canonical source ID collision")
+    return sources, lengths, indices, forward, len(duplicate_rows)
+
+
+def adapt_intersection_phase(
+    data,
+    *,
+    group_id,
+    actual_brush_id,
+    channel,
+    full_mvp,
+    width,
+    height,
+    mesh_count,
+    policy,
+    max_gap_px,
+    candidate_budget=1_000_000,
+    endpoint_count=None,
+    mesh_triangle_counts=None,
+    checkpoint=None,
+    include_arc=False,
+    _phase_only=False,
+    _compact_policy=False,
+):
+    """Return original-instance phase/active plus canonical, topology and policy proof.
+
+    Required ``data`` keys are ``world`` (N,2,3), ``edges`` (N,2) exact
+    endpoint IDs, ``pair`` (N,2) nonnegative global triangle indices,
+    ``references`` (N,2,2) as ``[mesh_index, local_triangle_index]`` per support
+    side, and ``supports`` with N rows.  Domain mesh pairs come only from
+    ``references``.  With explicit ``mesh_triangle_counts``, ``pair`` is also
+    checked against ``prefix[mesh] + local_triangle``.  Extra soup keys are
+    ignored and never modified.
+
+    ``group_id``, ``actual_brush_id`` and ``channel`` are completed caller
+    selections.  ``full_mvp`` is the full world-to-clip matrix and ``width`` /
+    ``height`` are the final bottom-left pixel dimensions.  Positive clip w is
+    required.  ``policy`` and ``max_gap_px`` are explicit. Policy v1 still accepts
+    only ``link_length_px=0``. Independent ``max_gap_px`` is bounded to 0..65536
+    screen pixels. Zero preserves the frozen complete return; positive values
+    add a separately named conservative degree-one gap phase-link stage.
+
+    Topology is the exact undirected endpoint-ID graph declared by ``edges``,
+    isolated by the canonical mesh-pair domain.  Degree-two chains are extracted
+    directly within each domain; an equal integer endpoint ID in different
+    mesh-pair domains is not connected.  The public single-position
+    ``build_chains`` API is not called.  The same canonical endpoint pair in two
+    mesh-pair domains remains in those separate domains rather than being
+    merged or rejected.  Shared topology endpoint samples may differ in the last
+    binary64 pixel bits: each canonical source uses one deterministic original
+    sample, all other samples and their original geometry remain untouched, and
+    the numeric spread is reported in ``shared_endpoint_diagnostics`` /
+    ``duplicate_sample_diagnostics``.
+
+    The result contains ``phase`` (N,2) in original data order, ``active`` (N,)
+    bool, ``canonical_ids`` (N,), ``canonical_map`` keyed by capture-local
+    canonical ID, the full ``topology`` evidence, the full v1 ``policy_plan``,
+    and the two geometry diagnostics.  Duplicate instances share one canonical
+    topology source/length, but their original order and reversed phase
+    direction are retained.  No coordinate is averaged, welded, snapped, or
+    used to infer the declared topology. Any malformed or contradictory domain/index,
+    nonfinite geometry, nonpositive w, exhausted budget or cancellation rejects
+    the whole call without returning partial output.
+    """
+    _need(type(include_arc) is bool, 'include_arc must be a boolean')
+    _need(not _compact_policy or _phase_only, 'compact policy is restricted to the drawing path')
+    cooperation = _Cooperation(checkpoint)
+    cooperation("start", force=True)
+    _need(type(data) is dict, "data must be a dict")
+    missing = [
+        key
+        for key in ("world", "edges", "pair", "references", "supports")
+        if key not in data
+    ]
+    _need(not missing, "data is missing required source arrays: " + ", ".join(missing))
+
+    group_id = _identifier(group_id, "group_id")
+    actual_brush_id = _identifier(actual_brush_id, "actual_brush_id")
+    channel = _identifier(channel, "channel")
+    width = _positive_pixels(width, "width")
+    height = _positive_pixels(height, "height")
+    mesh_count = _positive_pixels(mesh_count, "mesh_count")
+    candidate_budget = _check_candidate_budget(candidate_budget)
+    policy = _checked_policy_header(policy, max_gap_px)
+    gap_radius = _finite_number(max_gap_px, "max_gap_px")
+
+    try:
+        world_shape = np.shape(data["world"])
+    except (TypeError, ValueError) as exc:
+        raise ValueError("world must have shape (N,2,3)") from exc
+    _need(
+        len(world_shape) == 3 and world_shape[1:] == (2, 3),
+        "world must have shape (N,2,3)",
+    )
+    count = world_shape[0]
+    _need(count <= MAX_INSTANCES, "input support instance count limit exceeded")
+    world = _float_array(data["world"], world_shape, "world")
+    edges = _integer_array(data["edges"], (count, 2), "edges")
+    pair = _integer_array(data["pair"], (count, 2), "pair")
+    references = _integer_array(data["references"], (count, 2, 2), "references")
+    try:
+        supports = np.asarray(data["supports"])
+    except (TypeError, ValueError) as exc:
+        raise ValueError("supports must expose one row per source instance") from exc
+    _need(supports.shape == (count, 2), "supports must have shape (N,2)")
+    if endpoint_count is not None:
+        endpoint_count = _integer(endpoint_count, "endpoint_count", minimum=0)
+        _need(
+            bool((edges < endpoint_count).all()),
+            "endpoint ID is outside endpoint_count",
+        )
+    full_mvp = _float_array(full_mvp, (4, 4), "full_mvp")
+    mesh_pair = _validate_mesh_references(
+        pair, references, mesh_count, mesh_triangle_counts
+    )
+    xy, weights = _project(world, full_mvp, width, height)
+
+    if _compact_policy and not np.any(edges[:, 0] == edges[:, 1]):
+        (topology_sources, lengths, source_indices, instance_forward,
+         duplicate_canonical_count) = _drawing_sources(
+            world, edges, pair, references, mesh_pair, xy, weights, group_id, actual_brush_id, channel, cooperation)
+        canonical_map = instance_to_canonical = shared_endpoint_diagnostics = duplicate_sample_diagnostics = None
+    else:
+        (topology_sources, canonical_map, instance_to_canonical, instance_forward,
+         duplicate_canonical_count, shared_endpoint_diagnostics, duplicate_sample_diagnostics) = _audited_sources(
+            world, edges, pair, references, mesh_pair, xy, weights, group_id, actual_brush_id, channel,
+            cooperation, _phase_only)
+        lengths = {sid: row["length_px"] for sid, row in canonical_map.items()}
     topology = _build_declared_topology(
         topology_sources,
         candidate_budget=candidate_budget,
         cooperation=cooperation,
+        source_lengths=lengths if _compact_policy else None,
     )
     phase_topology = topology
     if gap_radius > 0:
         phase_topology = link_declared_topology(
             topology, topology_sources, max_gap_px=gap_radius,
             candidate_budget=candidate_budget, cooperation=cooperation)
-    policy_plan = plan_style_chains(
-        phase_topology["chains"],
-        phase_topology["xy_by_source"],
-        policy,
-        checkpoint=lambda: cooperation("policy", force=True),
-    )
-    spans = {row["source_id"]: row for row in policy_plan["source_spans"]}
-    _need(
-        set(spans) == set(canonical_map),
-        "policy source spans do not conserve every canonical source exactly once",
-    )
-    _need(
-        len(policy_plan["source_spans"]) == len(canonical_map),
-        "policy emitted a duplicate source span",
-    )
-    suppressed = set(policy_plan["suppressed_sources"])
-    _need(
-        len(suppressed) == len(policy_plan["suppressed_sources"]),
-        "policy suppressed a canonical source more than once",
-    )
-    _need(suppressed <= set(canonical_map), "policy suppressed an unknown source")
-
-    phase = np.empty((count, 2), dtype=np.float64)
-    active = np.empty(count, dtype=np.bool_)
-    if include_arc:
-        from .dash_splitter import arc_spans_from_policy
-        arc_by_source, unused_totals = arc_spans_from_policy(policy_plan,
-            checkpoint=lambda: cooperation('arc_metric', force=True))
-        arc = np.empty((count, 2), dtype=np.float64)
-    for index in range(count):
-        cooperation("phase_instances")
-        sid = instance_to_canonical[index]
-        span = spans[sid]
-        values = span["chain_parameters"]
-        _need(
-            type(values) is list and len(values) == 2,
-            "policy source span must contain two phase values",
+    if _compact_policy:
+        # The renderer only needs numeric spans and the public policy counts.
+        # Reuse the boundary phase worker's traversal, omitting policy IDs and
+        # proof records that are produced by the public diagnostic entry.
+        ordinals = {sid: index for index, sid in enumerate(lengths)}
+        phases, masks, arcs, collapsed, counts, _ = _linked_phase_spans(
+            phase_topology["chains"], phase_topology["xy_by_source"], ordinals, policy,
+            include_arc=include_arc, checkpoint=lambda: cooperation("policy", force=True),
         )
-        c0 = _finite_number(values[0], "chain parameter")
-        c1 = _finite_number(values[1], "chain parameter")
-        _need(
-            0.0 <= c0 <= 1.0 and 0.0 <= c1 <= 1.0,
-            "policy phase must remain in the original source-u domain [0,1]",
-        )
-        if not instance_forward[index]:
-            c0, c1 = c1, c0
-        phase[index] = (c0, c1)
-        active[index] = sid not in suppressed
+        if collapsed:
+            from .dash_splitter import DashPrecisionError
+            raise DashPrecisionError('positive source length cannot advance finite prefix')
+        cooperation("phase_instances", force=True)
+        reverse = ~np.asarray(instance_forward, np.bool_)
+        phase = np.asarray(phases, np.float64).reshape(-1, 2)[source_indices]
+        phase[reverse] = phase[reverse, ::-1]
+        active = np.asarray(masks, np.bool_)[source_indices]
         if include_arc:
-            ends = arc_by_source[sid]
-            arc[index] = ends if instance_forward[index] else ends[::-1]
-
-    canonical_ids = [instance_to_canonical[index] for index in range(count)]
-    _need(len(canonical_ids) == count, "canonical instance mapping is incomplete")
-    try:
-        canonical_length_sum = math.fsum(
-            record["length_px"] for record in canonical_map.values()
+            arc = np.asarray(arcs, np.float64).reshape(-1, 2)[source_indices]
+            arc[reverse] = arc[reverse, ::-1]
+        policy_plan = {"evidence": {"counts": counts}}
+        suppressed_count = counts["suppressed_sources"]
+    else:
+        policy_plan = plan_style_chains(
+            phase_topology["chains"],
+            phase_topology["xy_by_source"],
+            policy,
+            checkpoint=lambda: cooperation("policy", force=True),
         )
+        spans = {row["source_id"]: row for row in policy_plan["source_spans"]}
+        _need(set(spans) == set(canonical_map), "policy source spans do not conserve every canonical source exactly once")
+        _need(len(policy_plan["source_spans"]) == len(canonical_map), "policy emitted a duplicate source span")
+        suppressed = set(policy_plan["suppressed_sources"])
+        _need(len(suppressed) == len(policy_plan["suppressed_sources"]), "policy suppressed a canonical source more than once")
+        _need(suppressed <= set(canonical_map), "policy suppressed an unknown source")
+        suppressed_count = len(suppressed)
+        phase = np.empty((count, 2), dtype=np.float64)
+        active = np.empty(count, dtype=np.bool_)
+        if include_arc:
+            from .dash_splitter import arc_spans_from_policy
+            arc_by_source, unused_totals = arc_spans_from_policy(policy_plan,
+                checkpoint=lambda: cooperation('arc_metric', force=True))
+            arc = np.empty((count, 2), dtype=np.float64)
+        for index in range(count):
+            cooperation("phase_instances")
+            sid = instance_to_canonical[index]
+            values = spans[sid]["chain_parameters"]
+            _need(type(values) is list and len(values) == 2, "policy source span must contain two phase values")
+            c0 = _finite_number(values[0], "chain parameter")
+            c1 = _finite_number(values[1], "chain parameter")
+            _need(0.0 <= c0 <= 1.0 and 0.0 <= c1 <= 1.0, "policy phase must remain in the original source-u domain [0,1]")
+            if not instance_forward[index]:
+                c0, c1 = c1, c0
+            phase[index] = (c0, c1)
+            active[index] = sid not in suppressed
+            if include_arc:
+                ends = arc_by_source[sid]
+                arc[index] = ends if instance_forward[index] else ends[::-1]
+
+    canonical_ids = instance_to_canonical
+    try:
+        canonical_length_sum = math.fsum(lengths.values())
     except OverflowError as exc:
         raise ValueError("canonical source length sum is outside binary64 range") from exc
     _need(
@@ -1028,14 +1122,14 @@ def adapt_intersection_phase(
         "duplicate_sample_diagnostics": duplicate_sample_diagnostics,
         "evidence": {
             "instance_count": count,
-            "canonical_source_count": len(canonical_map),
-            "duplicate_instance_count": count - len(canonical_map),
-            "duplicate_canonical_count": len(duplicate_sample_diagnostics),
+            "canonical_source_count": len(lengths),
+            "duplicate_instance_count": count - len(lengths),
+            "duplicate_canonical_count": duplicate_canonical_count,
             "active_instance_count": int(active.sum()),
             "suppressed_instance_count": count - int(active.sum()),
             "original_order_preserved": True,
             "canonical_length_sum_px": canonical_length_sum,
-            "suppressed_canonical_count": len(suppressed),
+            "suppressed_canonical_count": suppressed_count,
             "max_gap_px": 0.0,
             "policy_link_length_px": 0.0,
             "intersection_gap_linking": "unimplemented_this_slice",
@@ -1102,6 +1196,12 @@ def adapt_intersection_phase(
             policy_link_length_px=0.0, gap_geometry_generated=False,
             gap_length_counted=False, public_build_chains_used=False)
     if include_arc:result['arc_px'] = arc
+    if _phase_only:
+        # Drawing consumes the full classification counts and phases. The
+        # per-sample audit products belong to the public diagnostic entry.
+        for name in ('canonical_map', 'canonical_ids', 'topology', 'shared_endpoint_diagnostics',
+                     'duplicate_sample_diagnostics'):
+            result.pop(name)
     return result
 
 
