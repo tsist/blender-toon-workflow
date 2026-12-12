@@ -172,6 +172,8 @@ def draw_bundle(geometry, frame, scene, evaluated_scene, progress, *, intersecti
         plan = (addon.effective_preset(scene, evaluated_scene=evaluated_scene)
                 if settings.style_mode == 'PRESET' else None)
         profiles = raster_profiles(plan)
+        boil = pencil('boil_strokes')
+        redraw = boil.snapshot(scene, evaluated_scene)
         from . import line_material_colors
         material_colors = line_material_colors.resolve(scene, plan)
         declarations = addon.element_configuration(settings)
@@ -179,7 +181,7 @@ def draw_bundle(geometry, frame, scene, evaluated_scene, progress, *, intersecti
             group_ids=[group['id'] for group in plan['groups']] if plan is not None else ['__BASIC__'])
             if declarations else None)
         style = None
-        if plan is None and (element_config is not None or eye_rows):
+        if plan is None and (element_config is not None or eye_rows or redraw is not None):
             layers = render_elements.basic_layers(geometry, frame, settings)
         elif plan is None:
             segments, supports = geometry.segment_records(frame['view'], frame['perspective'], settings)
@@ -225,12 +227,15 @@ def draw_bundle(geometry, frame, scene, evaluated_scene, progress, *, intersecti
                 frame['perspective'], w, h, 1, settings, chain_phase=chain_phase,
                 map_amounts=maps, dash_patterns=dashes,
                 compact_brush_records=pencil('brush_engine').compact_raster_enabled(),compact_source_alpha=True,
-                include_provenance=element_config is not None or bool(eye_rows) or bool(profiles) or material_colors is not None), progress)
+                include_provenance=element_config is not None or bool(eye_rows) or bool(profiles) or material_colors is not None or redraw is not None), progress)
             del chain_phase
         if profiles:
             layers = [dict(layer, **profiles[layer['group_id']])
                       if layer['group_id'] in profiles else layer for layer in layers]
         layers, material_color_report = line_material_colors.apply(geometry, layers, material_colors)
+        layers, boil_report = boil.apply(geometry, layers, redraw, w, h, frame['mvp'])
+        if redraw is not None:
+            Renderer = boil.renderer_class(Renderer)
         author_layers = [{key: layer[key] for key in ('line_id', 'group_id', 'actual_brush',
             'samples_per_axis', 'coverage_profile', 'feather_px', 'post_filter_sigma') if key in layer}
             for layer in layers]
@@ -259,6 +264,8 @@ def draw_bundle(geometry, frame, scene, evaluated_scene, progress, *, intersecti
             if isinstance(value, np.ndarray):
                 return value.tolist()
             raise TypeError('Non-JSON line metadata: ' + type(value).__name__)
+        if boil_report is not None:
+            metadata['line_boil'] = boil_report
         metadata = json.loads(json.dumps(metadata, allow_nan=False, default=json_value))
         pixel_profile = any(row['coverage_profile'] == 'pixel_box.v1' for row in profiles.values())
         if pixel_profile:

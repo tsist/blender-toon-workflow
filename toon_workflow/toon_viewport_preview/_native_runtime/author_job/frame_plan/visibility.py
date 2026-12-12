@@ -51,7 +51,7 @@ class Visibility:
             palette = self.palette(meta['materials'], material_cache)
             present = palette if whole else palette.intersection(wanted)
             return whole or bool(present), present if need_names else ()
-        if mesh.name in group['object_ids']:
+        if mesh.name in group['object_ids'] or meta.get('smear_source') in group['object_ids']:
             return True, self.palette(meta['materials'], material_cache) if need_names else ()
         if not group['material_names']:
             return False, ()

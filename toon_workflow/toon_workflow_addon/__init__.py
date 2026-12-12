@@ -5,10 +5,10 @@ SPDX-License-Identifier: GPL-3.0-or-later
 
 from .host_compat import is_supported_host
 
-__version__ = '1.0.1'
+__version__ = '1.3.0'
 
 bl_info = {'name': '三渲二工作台', 'author': 'Blender AI',
-           'version': (0,52,1), 'blender': (5,2,0), 'category': '3D View'}
+           'version': (1,3,0), 'blender': (5,3,0), 'category': '3D View'}
 _active=False
 _owned=set()
 
@@ -37,7 +37,10 @@ def _components():
             ('omni_preview_ui',omni_preview_ui,omni_preview_ui.register,omni_preview_ui.unregister),
             ('pencil_ui',pencil_ui,pencil_ui.install,pencil_ui.uninstall)]
     if is_supported_host(bpy.app.version):
-        from . import asset_viewport_helper, eye_through_ui, lighting_53_ui, preset_library_ui
+        from . import asset_viewport_helper, eye_through_ui, lighting_53_ui, line_boil, line_boil_ui, preset_library_ui, smear_ui
+        parts.append(('smear_ui', smear_ui, smear_ui.register, smear_ui.unregister))
+        parts.append(('line_boil', line_boil, line_boil.register, line_boil.unregister))
+        parts.append(('line_boil_ui', line_boil_ui, line_boil_ui.register, line_boil_ui.unregister))
         parts.append(('lighting_53_ui', lighting_53_ui,
                       lambda: lighting_53_ui.register(include_panel=False), lighting_53_ui.unregister))
         parts.append(('eye_through_ui', eye_through_ui,

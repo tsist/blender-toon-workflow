@@ -26,7 +26,7 @@ EXR_TILE_ROWS = 64
 _ID = re.compile(r'[A-Za-z0-9_]{1,32}\Z')
 PRIMITIVE_ARRAYS = ('projected', 'world', 'supports', 'widths', 'alphas',
                     'alpha_source_ids', 'source_indices', 'source_mesh_indices',
-                    'source_kinds', 'category_bits','preclassified','brush_effect_rows','brush_phase','rgb_endpoints','line_function_policy')
+                    'source_kinds', 'category_bits','preclassified','boil_source','brush_effect_rows','brush_phase','rgb_endpoints','line_function_policy')
 
 
 def _bool(value, name):

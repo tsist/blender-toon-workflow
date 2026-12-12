@@ -336,7 +336,7 @@ def install(viewport, pencil, adapter):
         started = perf_counter()
         frame = pencil('style_job')._frame_snapshot(
             state.geometry, plan, view, matrix, perspective, width, height, scale, settings,
-            False, state.chain_phase, state.map_amounts, state.dash_patterns,
+            getattr(state, '_line_boil_active', False), state.chain_phase, state.map_amounts, state.dash_patterns,
             viewport.compact_raster_enabled(), True)
         need_intersections = (settings.intersection_enabled and pencil('intersection_strokes')._plan(plan) is not None)
         parts = dict(state_id=id(state), request=state.request, frame=list(state.key[8]), scene_epoch=state.geometry_epoch,

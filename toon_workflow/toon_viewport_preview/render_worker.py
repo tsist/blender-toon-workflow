@@ -85,8 +85,11 @@ def main(request_path):
     if Path(package.__file__).resolve().parent != root:
         raise ValueError('Line worker imported the wrong candidate bundle')
     from toon_workflow.toon_viewport_preview import _candidate_runtime
+    from toon_workflow.toon_workflow_addon import line_boil
+    from toon_workflow.toon_viewport_preview import boil_strokes
     package.register()
     try:
+        line_boil.register()
         progress('LOADING')
         bpy.ops.wm.open_mainfile(filepath=str(snapshot),use_scripts=False)
         scene=bpy.data.scenes[request['scene']]
@@ -176,6 +179,7 @@ def main(request_path):
                                 or frame['metadata']['frame_subframe'] != 0.0):
                             raise ValueError('RENDER camera witness does not match the requested integer frame')
                         settings=scene.toon_viewport_preview
+                        redraw=boil_strokes.snapshot(scene, depsgraph.scene_eval)
                         plan=addon.effective_preset(scene,evaluated_scene=depsgraph.scene_eval) if settings.style_mode=='PRESET' else None
                         map_amounts=addon._map_amounts(scene,plan,evaluated_scene=depsgraph.scene_eval) if plan is not None else {}
                         dash_patterns=addon._dash_patterns(scene,plan) if plan is not None else {}
@@ -208,7 +212,7 @@ def main(request_path):
 
                                 layers, style = public_frame_job.build_layers(
                                     geometry, plan, frame, settings, chain_inputs, map_amounts, dash_patterns,
-                                    addon.dash_controls, element_config is not None, frame_progress)
+                                    addon.dash_controls, element_config is not None or redraw is not None, frame_progress)
                                 check_cancelled()
                             else:
                                 chain_phase=None
@@ -239,7 +243,7 @@ def main(request_path):
                                     chain_phase=chain_compute.compute_snapshot(chain_payload,lambda:progress('CHAIN_PHASE'))
                                     del chain_payload
                                 steps=build_layers_steps(geometry,plan,frame['view'],frame['mvp'],frame['perspective'],w,h,1,settings,
-                                                        include_provenance=element_config is not None,chain_phase=chain_phase,
+                                                        include_provenance=element_config is not None or redraw is not None,chain_phase=chain_phase,
                                                          map_amounts=map_amounts,dash_patterns=dash_patterns)
                                 while True:
                                     try:value=next(steps);progress('STYLING',detail=value)
@@ -251,8 +255,11 @@ def main(request_path):
                             projected,indices,u=project_segments(segments,frame['mvp'],w,h,with_parameters=True)
                             world=segments[indices,0,None,:]+u[:,:,None]*(segments[indices,1]-segments[indices,0])[:,None,:]
                             supports=supports[indices]
-                            if element_config is not None:layers=render_elements.basic_layers(geometry,frame,settings)
-                        renderer=Renderer()
+                            if element_config is not None or redraw is not None:layers=render_elements.basic_layers(geometry,frame,settings)
+                        if redraw is not None:
+                            layers=boil_strokes.preview_layers(layers,plan,dash_patterns)
+                        layers, boil_report = boil_strokes.apply(geometry,layers,redraw,w,h,frame['mvp'])
+                        renderer=(boil_strokes.preview_renderer(Renderer) if redraw is not None else Renderer)()
                         combined=render_elements.combined_layers(layers) if element_config is not None else layers
                         for value in renderer.render_steps(geometry,frame['mvp'],projected,settings,w,h,1,supports,world=world,layers=combined):
                             progress('DRAWING',detail=value)
@@ -297,6 +304,8 @@ def main(request_path):
                             settings_time='SUBMISSION_SNAPSHOT',source_text_executed=False,
                             evaluated_view_layer=depsgraph.view_layer.name,source_layer_enabled_flags=layer_flags_before,
                             render_callback_count=callback_count)
+                        if boil_report is not None:
+                            result['line_boil'] = boil_report
                         report.update(ok=True,result=result)
                         # Only a tiny private Render Result is needed. The line PNG is
                         # already resolved above; no compositor or beauty pass is run.
@@ -416,6 +425,7 @@ def main(request_path):
             scene.render.engine=old_engine
             bpy.utils.unregister_class(TOON_ISOLATED_RENDER)
     finally:
+        line_boil.unregister()
         package.unregister()
 
 

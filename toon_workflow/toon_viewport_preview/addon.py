@@ -488,7 +488,8 @@ class State:
                                          and (_capture_dispatch is None or not _capture_dispatch.defer_marks(self, context))),
                              replay=replay, defer_mark_rebuild=self._defer_author_marks(context, members, replay))
             self.last_presentation = (mode, context.space_data.shading.type) if replay is None else None
-            fixed_camera_playback.note_line(context)
+            if not getattr(self, '_line_boil_active', False):
+                fixed_camera_playback.note_line(context)
             generation_key=(self.request,mode)
             if self.motion_key!=generation_key:
                 self.motion_key=generation_key
@@ -567,6 +568,8 @@ class State:
         replay=playback_cache.active_frame(context.scene)
         frozen=replay.overlay if replay is not None else None
         settings=frozen['settings'] if frozen else getattr(context.scene,PROP)
+        boil=frozen.get('line_boil') if frozen else _line_boil_snapshot(context)
+        self._line_boil_active=boil is not None
         rv3d=context.region_data
         width,height=context.region.width,context.region.height
         members=_source_members(context) if members is None else members
@@ -580,6 +583,8 @@ class State:
         preset=None if frozen or settings.style_mode!='PRESET' else settings.preset_text
         preset_pointer=None if preset is None else preset.as_pointer()
         key=(epoch,capture_members,width,height,view,projection,style,perspective,frame,preset_pointer);now=time.perf_counter()
+        if boil is not None:
+            key+=(_line_boil_key(boil),)
         key_changed = key != self.key
         if key_changed:
             self.cancel_view_work();self.refined=False
@@ -716,6 +721,7 @@ class State:
                         rv3d.is_perspective,rw,rh,scale,settings,allow_intersection_capture=False,chain_phase=self.chain_phase,
                         map_amounts=self.map_amounts,dash_patterns=self.dash_patterns,
                         compact_brush_records=compact_raster_enabled(),compact_source_alpha=True,
+                        include_provenance=boil is not None,
                         scheduler=_phase_manager(),owner=self.phase_owner)
                 ready,result=self._advance('style_preparation',context)
                 if not ready:return False
@@ -724,13 +730,33 @@ class State:
                 world=None;supports=np.empty((0,2),np.float32)
             else:
                 started=time.perf_counter()
-                segments,supports=self.geometry.segment_records(rv3d.view_matrix,rv3d.is_perspective,settings)
-                projected,indices,source_u=project_segments(segments,matrix,rw,rh,with_parameters=True)
-                world=segments[indices,0,None,:]+source_u[:,:,None]*(segments[indices,1]-segments[indices,0])[:,None,:]
-                supports=supports[indices];self.pending_projected=projected
+                segments,supports=(self.geometry.segment_records(rv3d.view_matrix,rv3d.is_perspective,settings)
+                                   if boil is None else (None,None))
+                if boil is None:
+                    projected,indices,source_u=project_segments(segments,matrix,rw,rh,with_parameters=True)
+                    world=segments[indices,0,None,:]+source_u[:,:,None]*(segments[indices,1]-segments[indices,0])[:,None,:]
+                    supports=supports[indices];self.pending_projected=projected
+                else:
+                    frame_input=dict(view=rv3d.view_matrix,perspective=rv3d.is_perspective,mvp=matrix,width=rw,height=rh)
+                    self.pending_layers=render_elements.basic_layers(self.geometry,frame_input,settings)
+                    for layer in self.pending_layers:
+                        layer['widths']*=scale
+                    world=None;supports=np.empty((0,2),np.float32)
                 elapsed=time.perf_counter()-started;self.classify_compute_seconds+=elapsed;self.work_compute_seconds+=elapsed;self.work_max_step=max(self.work_max_step,elapsed)
-            if self.renderer is None:
-                started=time.perf_counter();self.renderer=Renderer();elapsed=time.perf_counter()-started
+            if boil is not None:
+                from . import boil_strokes
+                started=time.perf_counter()
+                self.pending_layers=boil_strokes.preview_layers(self.pending_layers,plan,self.dash_patterns)
+                self.pending_layers,report=boil_strokes.apply(self.geometry,self.pending_layers,boil,rw,rh,matrix)
+                self.pending_style_report=dict(self.pending_style_report or {},line_boil=report)
+                self.pending_projected=np.empty((sum(len(layer['projected']) for layer in self.pending_layers),2,3),np.float32)
+                elapsed=time.perf_counter()-started
+                self.work_compute_seconds+=elapsed;self.work_max_step=max(self.work_max_step,elapsed)
+            if self.renderer is None or getattr(self,'_line_boil_renderer',False)!=(boil is not None):
+                started=time.perf_counter()
+                self.renderer=_line_boil_renderer(boil)
+                self._line_boil_renderer=boil is not None
+                elapsed=time.perf_counter()-started
                 self.work_compute_seconds+=elapsed;self.work_max_step=max(self.work_max_step,elapsed)
             self.render_preparation=self.renderer.render_steps(self.geometry,matrix,self.pending_projected,settings,
                 rw,rh,scale,supports,world=world,layers=self.pending_layers)
@@ -757,6 +783,27 @@ class State:
         self.history.append(self.metrics.copy());self.history=self.history[-32:]
         self.pending_layers=self.pending_style_report=self.pending_projected=None
         context.area.tag_redraw();return True
+
+
+def _line_boil_snapshot(context, graph=None):
+    scene=context.scene
+    settings=getattr(scene,'toon_line_boil',None)
+    if settings is None or not settings.enabled:
+        return None
+    from . import boil_strokes
+    graph=context.evaluated_depsgraph_get() if graph is None else graph
+    return boil_strokes.snapshot(scene,graph.scene_eval)
+
+
+def _line_boil_key(config):
+    return json.dumps(config,sort_keys=True,ensure_ascii=False,separators=(',',':'),allow_nan=False)
+
+
+def _line_boil_renderer(config):
+    if config is None:
+        return Renderer()
+    from . import boil_strokes
+    return boil_strokes.preview_renderer(Renderer)()
 
 
 def _state_key(context):
@@ -1043,8 +1090,9 @@ def _save_outputs(state,key,context):
 
 
 class CameraRun:
-    def __init__(self,geometry,frame,settings,plan,signature):
+    def __init__(self,geometry,frame,settings,plan,signature,*,boil=None):
         self.geometry=geometry;self.frame=frame;self.signature=signature
+        self.boil=boil
         self.phase_owner=uuid.uuid4().hex
         self.map_amounts=_map_amounts(settings.id_data,plan) if plan is not None else {}
         self.dash_patterns=_dash_patterns(settings.id_data,plan) if plan is not None else {}
@@ -1057,7 +1105,10 @@ class CameraRun:
             layers,style=yield from build_layers_steps(self.geometry,plan,f['view'],f['mvp'],
                 f['perspective'],w,h,1,settings,allow_intersection_capture=False,chain_phase=chain_phase,
                 map_amounts=self.map_amounts,dash_patterns=self.dash_patterns,
-                compact_brush_records=compact_raster_enabled())
+                compact_brush_records=compact_raster_enabled(),include_provenance=self.boil is not None)
+            projected=np.empty((0,2,3),np.float32);supports=np.empty((0,2),np.float32);world=None
+        elif self.boil is not None:
+            layers=render_elements.basic_layers(self.geometry,f,settings)
             projected=np.empty((0,2,3),np.float32);supports=np.empty((0,2),np.float32);world=None
         else:
             segments,supports=self.geometry.segment_records(f['view'],f['perspective'],settings)
@@ -1065,7 +1116,12 @@ class CameraRun:
             world=segments[indices,0,None,:]+source_u[:,:,None]*(segments[indices,1]-segments[indices,0])[:,None,:]
             supports=supports[indices]
             yield dict(stage='camera-projection')
-        self.renderer=Renderer()
+        if self.boil is not None:
+            from . import boil_strokes
+            layers=boil_strokes.preview_layers(layers,plan,self.dash_patterns)
+            layers,report=boil_strokes.apply(self.geometry,layers,self.boil,w,h,f['mvp'])
+            style=dict(style or {},line_boil=report)
+        self.renderer=_line_boil_renderer(self.boil)
         yield from self.renderer.render_steps(self.geometry,f['mvp'],projected,settings,
             w,h,1,supports,world=world,layers=layers)
         return style
@@ -1084,9 +1140,10 @@ def _close_camera_run(token):
     return None
 
 
-def _camera_signature(frame,state,settings):
-    return (frame['signature'],id(state.geometry),state.geometry_epoch,
-            state.geometry_members,_style_signature(settings))
+def _camera_signature(frame,state,settings,boil=None):
+    key=(frame['signature'],id(state.geometry),state.geometry_epoch,
+         state.geometry_members,_style_signature(settings))
+    return key+(_line_boil_key(boil),) if boil is not None else key
 
 
 def _advance_camera_outputs(state,key,context):
@@ -1096,13 +1153,14 @@ def _advance_camera_outputs(state,key,context):
         try:
             from .camera import capture,extract_pixels
             settings=getattr(context.scene,PROP);frame=capture(context)
-            signature=_camera_signature(frame,state,settings)
+            boil=_line_boil_snapshot(context)
+            signature=_camera_signature(frame,state,settings,boil)
             run=_camera_runs.get(job['id'])
             if run is None or run.signature!=signature:
                 warning=_close_camera_run(job['id'])
                 if warning:job['cleanup_warning']=warning
                 plan=effective_preset(context.scene) if settings.style_mode=='PRESET' else None
-                run=CameraRun(state.geometry,frame,settings,plan,signature)
+                run=CameraRun(state.geometry,frame,settings,plan,signature,boil=boil)
                 _camera_runs[job['id']]=run
                 job['restarts']=job.get('restarts',-1)+1
                 job['binding']=frame['metadata']
@@ -1117,7 +1175,7 @@ def _advance_camera_outputs(state,key,context):
                         source_names=state.geometry.names,style_report=done.value)
                     pixels=np.asarray(run.renderer.color.read(),np.float32).reshape(frame['height'],frame['width'],4)
                     pixels=extract_pixels(frame,pixels)
-                    if _camera_signature(capture(context),state,settings)!=signature:
+                    if _camera_signature(capture(context),state,settings,_line_boil_snapshot(context))!=signature:
                         _close_camera_run(job['id']);break
                     result=save_image_new(job['path'],pixels,pixel_aspect=frame['metadata']['pixel_aspect'])
                     # The durable output precedes all UI and cleanup work.

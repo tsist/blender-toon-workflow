@@ -67,13 +67,22 @@ def migrate(document,recipe,updates):
 
 def checked_meta(meta,count):
     from .material_arrays import uniform
-    need(type(meta) is dict and set(meta)=={'objects','collections','materials'},'Missing captured selector identities')
+    fields = {'objects','collections','materials'}
+    need(type(meta) is dict and set(meta) in (fields, fields | {'smear_source','smear_slots'}),
+         'Missing captured selector identities')
     for kind in ('objects','collections'):
         need(type(meta[kind]) in (list,tuple) and all(type(x) is str for x in meta[kind]),'Invalid captured selector identities')
     values=np.asarray(meta['materials'])
     need(values.shape==(count,) and values.dtype.kind in 'US','Invalid captured material selector identities')
     detached = np.broadcast_to(values[:1].copy(), values.shape) if uniform(values) else values.copy()
-    return dict(objects=list(meta['objects']),collections=list(meta['collections']),materials=detached)
+    result = dict(objects=list(meta['objects']),collections=list(meta['collections']),materials=detached)
+    if 'smear_source' in meta:
+        aliases = meta['smear_slots']
+        need(isinstance(meta['smear_source'], str) and isinstance(aliases, dict)
+             and all(isinstance(k, str) and isinstance(v, str) for k, v in aliases.items()),
+             'Invalid historical mesh source')
+        result.update(smear_source=meta['smear_source'], smear_slots=dict(aliases))
+    return result
 
 def face_membership(name,face_names,group,meta=None):
     """One predicate used by boundary, phase and both intersection consumers."""
@@ -81,7 +90,11 @@ def face_membership(name,face_names,group,meta=None):
     get=group.get if isinstance(group,dict) else lambda k,default=None:getattr(group,k,default)
     selection=get('selection')
     if selection is None:
-        return name in get('object_ids'),membership(face_names,get('material_names'))
+        objects, materials = get('object_ids'), get('material_names')
+        if meta and 'smear_source' in meta:
+            materials = [*materials, *(slot for slot, source in meta['smear_slots'].items() if source in materials)]
+            return name in objects or meta['smear_source'] in objects, membership(face_names, materials)
+        return name in objects, membership(face_names, materials)
     need(meta is not None,'Explicit selectors require captured datablock identities')
     whole=bool(set(selection['objects'])&set(meta['objects']) or set(selection['collections'])&set(meta['collections']))
     return whole,membership(meta['materials'],selection['materials'])

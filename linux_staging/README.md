@@ -1,15 +1,16 @@
 # Linux x64 staging: not an installable workbench release
 
-The default `build.py` and the Windows payload are unchanged. The separate
+This procedure is pinned to the original 1.0.1 source tree. The separate
 candidate uses a locally compiled Linux outline engine and explicit loader
 ownership. Linux releases remain **blocked**: the interactive add-on and its
 worker assume that package files and their names stay protected during use.
 The staging build preserves their registration guard. A successful build,
 extension metadata check, describe command, or ELF test is not an enable pass.
 
-From this repository on the **qualified** toolchain, use fresh output paths:
+Start from a separate checkout of [the reviewed 1.0.1 revision](https://github.com/tsist/blender-toon-workflow/tree/231ab231bf763817912d0335746336e537ffeef6) on the **qualified** toolchain. Check the revision before building. Keep the original validated inputs and all archive checks. The default branch now builds Windows 1.3.0 RC1, which cannot replace the pinned stock ZIP.
 
 ```sh
+test "$(git rev-parse HEAD)" = 231ab231bf763817912d0335746336e537ffeef6 || exit 1
 export PYTHONDONTWRITEBYTECODE=1
 work=$(mktemp -d)
 python build.py "$work/windows.zip"

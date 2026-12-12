@@ -1,34 +1,30 @@
 ---
 name: blender-toon-workflow
-description: 使用统一 Toon Workflow 插件与公共 blenderctl 制作和精修三渲二风格，涵盖区域着色与混合 PBR、风格化伪厚涂 4K 身体贴图与手足蚌壳 UV/指甲高光、面部 SDF 影形、头部与颈身法向、头发高光、Blender 5.3 实时眉眼透发、色阶配色与口腔舌影、二维视口描边、镜头修形、环绕预览、5.3 视口防黑屏交付与后台线稿通道输出。接到角色或场景三渲二风格化、风格化皮肤贴图与手足 UV 优化、眉眼透发配置、描边防抖清噪排错或输出独立线色通道交下游合成时使用。
+description: 使用统一 Toon Workflow 插件与公共 blenderctl 制作和精修三渲二风格，涵盖区域着色与混合 PBR、风格化伪厚涂 4K 身体贴图与手足蚌壳 UV/指甲高光、面部 SDF 影形、头部与颈身法向、头发高光、Blender 5.3 实时眉眼透发、色阶配色与口腔舌影、二维视口描边、手绘重描（line boil）、动作拖影、镜头修形、环绕预览、5.3 视口防黑屏交付与后台线稿通道输出。接到角色或场景三渲二风格化、风格化皮肤贴图与手足 UV 优化、眉眼透发配置、拍三换笔、停笔控制、描边防抖清噪排错或输出独立线色通道交下游合成时使用。
 metadata:
-  version: "1.0.2"
+  version: "1.3.0"
 ---
 
 # Blender 三渲二工作流
 
-用 `blenderctl --edition toon@1.0.0 toon-workflow describe` 读回 1.0 的包清单。保存场景的联合输出分别核对 Beauty、Line、OpticalLine、Combined。既有 0.52.1 和 0.52.3 作业显式选择原发行版，再使用保存的请求与原作业目录恢复。
+使用 Windows Blender 5.3.0 和 Toon Workflow 1.3.0 RC1 时，先读[手绘重描与动作拖影](references/line-boil.md)。旧工程默认关闭重描，保留原版作业和源文件。历史版和完整制作环境的专项命令只在对应版本可用，先用当前命令行核对。
 
 本技能负责把定稿角色、道具或镜头做成可控的三渲二画面与独立线稿通道，属于 [渲染与风格化部门](https://github.com/tsist/blender-ai-workflow/blob/main/skills/blender-work-methodology/references/departments/render.md)。工作聚焦着色、影形、描边、镜头修形与联合输出，保留上游传入的原网格、UV、法向、权重、形态键、骨架与动作；公共 CLI 的批次目录、SHA 校验与长作业等待见 [blender-cli](https://github.com/tsist/blenderctl/blob/main/skills/blender-cli/SKILL.md)。
 
 ## 第一步：查真实入口，摸清场景与分层
 
-动手前先通过公共入口查清当前宿主与可用子命令，省去猜参数名或套旧接口的麻烦。
+在 [blenderctl](https://github.com/tsist/blenderctl) 公共仓库根目录运行，假设两个仓库并排存放，`BLENDER_PATH` 是 Blender 可执行文件的完整路径。
 
 ```powershell
 $ctl = './blenderctl.ps1'
-
-# 查看 Toon 产品入口与当前宿主环境
-& $ctl discover --product toon
-& $ctl discover --product toon --edition 0.52.3 --action 'toon53.bind#DIRECTIONAL_FACE'
-
-# 查看工作流契约与子命令帮助（纯查询，直接返回）
-& $ctl --edition toon@0.52.3 toon-workflow describe
-& $ctl toon-workflow --help
-& $ctl toon-workflow viewport-lines --help
+$env:BLENDERCTL_TOON_1_3_0_BUNDLE = (Resolve-Path ../blender-toon-workflow/toon_workflow).Path
+$opts = @('--blender', $env:BLENDER_PATH, '--edition', 'toon@1.3.0', 'toon-workflow')
+& $ctl @opts describe
+& $ctl @opts describe --operation line-boil --schema
+& $ctl @opts line-boil --help
 ```
 
-本流程的制作基线为 Windows Blender 5.3.0 `02f0899d78e3` 与已签收的 Toon 0.52.3。磁盘作业用 `--edition toon@版本` 选择同版实现；`lighting-author` 在请求内指定 `edition`。旧作业使用其原版实现指纹。核对新版部署、候选范围与保存稿交接时，见 [公共 CLI 交接](references/cli-ops-and-handoff.md)。
+当前版本提供 `describe`、`line-boil`、`run`、`inspect`、`edit` 和 `recover`。早期的 0.52.1、0.52.3 和 1.0.1 作业保留原版实现与原目录。其他历史操作见[命令行与合成交接](references/cli-ops-and-handoff.md)。
 
 建好独立批次目录并在工作副本上只读摸底，留好源文件对照：
 
@@ -62,6 +58,8 @@ $ctl = './blenderctl.ps1'
 ## 第四步：设置二维描边、线色与镜头修形
 
 先查清当前工程是 `BASIC` 还是 `PRESET` 线模式，顺着现有作者做最小增量修改，保留原模型顶点绘制与锐边（Mark Sharp）。
+
+**需要手绘重描时**，先在独立副本的描边页启用。默认拍三，预设模式一键分区。先确认五官与透发线稳住，再调弧度和笔压。通过停笔区间保持笔形，动作与遮挡仍逐帧更新。拖影继承源部位并减弱。对静止姿势按第 1、2、4、1 帧的顺序取样，检查换笔和乱序复现，再看转头、遮挡与变焦。[分区、遮罩和保存示例](references/line-boil.md)
 
 1. **调线宽、线组与笔刷（含内置 MYGO / MU 描边预设）**：MU 角色统一标定描边优先直接套用插件内置预设库（N 面板 `描边/着色 → 三渲二预设库`，或公共 CLI `toon-workflow outline-preset` 支持 `list/detect/inspect/apply/save`，内置 `mygo_mu_1080p_standard` 有界防挤占防消失与 `mygo_mu_1080p_fast_batch` 高速批渲两档，并同库管理 `cel3_mygo_standard` 材质预设）；整体静态线宽走 `toon-workflow edit`（`BASIC`）；多线组、选择器、边源、像素线宽、线模板与渲染元素走 `toon-workflow viewport-lines`；笔刷形态、虚线、链角度与映射衰减走 `toon-workflow brush-settings`。
 2. **配材质线色与五官短线**：用 `viewport-lines edit-line-material` 按 `AUTHOR_RGB`、`NODE_RGBA` 或 `UV_IMAGE` 协调墨色；鼻嘴短线缺失时用 `freestyle_edge` 自主选边组补回单一轮廓，再用局部 `CORNER` R 属性减掉重复碎线。

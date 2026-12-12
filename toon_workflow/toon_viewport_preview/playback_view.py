@@ -28,6 +28,7 @@ def capture(context, number, remaining):
                                          for group in settings.groups))
     points = {obj.name: np.array(obj.evaluated_get(graph).matrix_world.translation, np.float64)
               for obj in context.view_layer.objects}
+    boil = addon._line_boil_snapshot(context, graph)
     result = dict(settings=style, signature=addon._style_signature(settings), plan=plan,
                   amounts=addon._map_amounts(scene, plan) if plan else {},
                   dashes=addon._dash_patterns(scene, plan) if plan else {},
@@ -36,7 +37,10 @@ def capture(context, number, remaining):
     # The common unanimated plan already belongs to addon's scene cache. An
     # animated authored plan is a separate document and is charged to this frame.
     extra = 0
+    if boil is not None:
+        result['line_boil'] = boil
+        extra += 4 * len(addon._line_boil_key(boil).encode('utf8'))
     if plan is not None and plan is not addon._preset(scene):
         import json
-        extra = 4 * len(json.dumps(plan['raw'], ensure_ascii=False).encode('utf8'))
+        extra += 4 * len(json.dumps(plan['raw'], ensure_ascii=False).encode('utf8'))
     return result, extra + sum(v.nbytes + len(name.encode('utf8')) + 128 for name,v in points.items())

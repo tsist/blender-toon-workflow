@@ -44,8 +44,18 @@ class TOONMEDIA_Settings(bpy.types.PropertyGroup):
 
 def snapshot(scene):
     settings = getattr(scene, PROP, None)
-    if settings is None or not settings.enabled:
+    if settings is None:
         return None
+    if not settings.enabled:
+        # Baked exposures depend on the real shot camera. Capture them on the
+        # existing native-camera path throughout the sequence, including holds.
+        from . import smear_geometry
+        active = any(child.get(smear_geometry.GENERATED) and child.get(smear_geometry.SHOT)
+                     and not child.hide_render for child in scene.collection.children)
+        if not active:
+            return None
+        return normalize_snapshot(dict(schema=SCHEMA, enabled=True, line_mode='OVERLAY',
+                                       line_optics=dict(line_optics.DEFAULTS), media_objects=[]))
     objects = []
     pointers = set()
     for item in settings.media_objects:

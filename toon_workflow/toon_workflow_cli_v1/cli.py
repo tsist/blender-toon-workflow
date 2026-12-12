@@ -44,10 +44,14 @@ def parser():
     tw=sub.add_parser('toon-workflow',help='explicit2D EEVEE/Pencil author domain')
     twa=tw.add_subparsers(dest='action',required=True,parser_class=Parser)
     twd=twa.add_parser('describe')
-    twd.add_argument('--operation',choices=['run','inspect','edit','recover'])
+    twd.add_argument('--operation',choices=['run','inspect','edit','recover','line-boil'])
     twd.add_argument('--schema',action='store_true')
     for action in ('run','inspect','edit','recover'):
         twa.add_parser(action).add_argument('--params',type=Path,required=True)
+    boil=twa.add_parser('line-boil', help='inspect or save hand-redrawn line settings in a new blend')
+    boil.add_argument('--params',type=Path,required=True,
+                      help='JSON with file, expected_sha256, context {scene, view_layer, frame}, and request')
+    boil.add_argument('--output',type=Path,help='new absolute .blend path, required for edits')
     for action in ('run','session'):
         rwa.add_parser(action).add_argument('--params',type=Path,required=True,help='complete UTF-8 domain params')
     pipes=sub.add_parser('pipeline',help='bounded candidate DAGs, isolated failures and explicit resume').add_subparsers(dest='action',required=True,parser_class=Parser)
@@ -344,9 +348,20 @@ def main(argv=None):
             raise Failure('INVALID_REQUEST', 'Choose --compact or --full')
         if args.command == 'toon-workflow' and args.action == 'describe':
             if args.background or args.compact:raise Failure('INVALID_REQUEST','Discovery does not start a job')
+            from line_boil_command import describe_contract
             from toon_workflow_public import describe
-            print(json.dumps(describe(args.operation,args.schema),ensure_ascii=False,allow_nan=False))
+            if args.operation == 'line-boil':
+                report = describe_contract(schema=args.schema)
+            else:
+                report = describe(args.operation,args.schema)
+                if not args.schema:
+                    report['operations'].append('line-boil')
+                    report['fields']['line-boil'] = describe_contract()['fields']
+            print(json.dumps(report,ensure_ascii=False,allow_nan=False))
             return 0
+        if args.command == 'toon-workflow' and args.action == 'line-boil':
+            from line_boil_command import main as run_line_boil
+            return run_line_boil(args)
         if args.command == 'rigging-workflow' and args.action == 'describe':
             if args.background or args.compact:
                 raise Failure('INVALID_REQUEST','Discovery does not start a job')

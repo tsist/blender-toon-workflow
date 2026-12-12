@@ -2,7 +2,11 @@
 
 这一份参考管怎么用 `blenderctl.ps1` 稳妥跑完 Toon 后台作业、接手现场 Blender 窗口里的手调改动、做好隔离保护与故障恢复，以及怎么把分层通道干净交给合成部门。
 
-## 1. 公共命令全景速查
+## Windows 1.3.0 RC1 的手绘重描
+
+先按[手绘重描操作说明](line-boil.md)设置独立版本目录并核对 `toon-workflow describe`。此版的 `line-boil` 负责保存重描参数和独立重开，`run` 负责联合渲染。下文记录早期发行版和完整制作环境的命令，使用前先核对对应版本实际支持的操作。
+
+## 1. 旧版公共命令速查
 
 所有操作先用 `discover --product toon` 和对应 `--help` 核对当前宿主与参数，再构造 UTF-8 JSON 提交。全局选项（`--jobs-dir`、`--transactions-dir`、`--timeout`、`--async`、`--compact`）放在子命令前面。
 

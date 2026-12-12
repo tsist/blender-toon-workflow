@@ -173,9 +173,11 @@ def _draw_line_display(layout, pencil):
 
 
 def _draw_lines(layout, context, settings, advanced):
-    from . import line_template_ui, preset_library_ui
+    from . import line_boil_ui, line_template_ui, preset_library_ui, smear_ui
     pencil = context.scene.toon_viewport_preview
     _draw_line_display(layout, pencil)
+    _module_sections(layout, context, 'line_viewport', (
+        ('line_boil', '手绘重描', line_boil_ui), ('smear_frames', '动作拖影', smear_ui)))
     _props(layout, pencil, 'style_mode')
     if pencil.style_mode == 'BASIC':
         _props(layout, pencil, 'line_width', 'line_color', 'opacity')

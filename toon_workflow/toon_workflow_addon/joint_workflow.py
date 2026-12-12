@@ -100,6 +100,8 @@ def _open(params):
     import bpy
     pencil_module = pencil()
     pencil_module.register()
+    from . import line_boil
+    line_boil.register()
     # Restore saved SDF picker RNA before image-consumer validation. Blender
     # keeps this pointer hidden when only the domain worker is imported.
     from . import sdf_ui

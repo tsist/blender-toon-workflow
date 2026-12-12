@@ -12,7 +12,7 @@
     {
       "file": "analytic_visibility.py",
       "sha256": "11de83ef82c82328dc448944ac45b27c756dc7c7f13827a00cd20c3a6b816eb7",
-      "current_sha256": "554539b82c73f5cae329100b2be17143dfb06de7e30e9f875f65fb655d4061ad",
+      "current_sha256": "e8afac02a95bd9ae48792cdad3daeba41f08523c96ac0d16db72664dd2eb1cb1",
       "modified": true,
       "source": "Original project toon_image_backend/analytic_visibility.py",
       "modification": "Certify event coverage by device batch, send only rejected rows to native merging, and compute outward triangle bounds in their destination buffer. Admit an optional compact index for validated affine perspective objects."

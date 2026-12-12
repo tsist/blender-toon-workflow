@@ -138,7 +138,11 @@ def _clip_positive(values0, values1, lo, hi, strict=False, unresolved=None):
         exact = Fraction.from_float(float(f0[j])) / (Fraction.from_float(float(f0[j]))-Fraction.from_float(float(f1[j])))
         root[j] = float(exact)
         if 0 < exact < 1 and not 0 < root[j] < 1:
-            raise UnresolvedVisibility('Positive clipping interval cannot be represented in float64')
+            if unresolved is None:
+                raise UnresolvedVisibility('Positive clipping interval cannot be represented in float64')
+            # A rounded endpoint on one plane is not proof that the final
+            # clipped interval is unrepresentable. Replay all planes exactly.
+            unresolved[j] = True
     new_lo = np.where(crossing & (f0 < 0), np.maximum(lo, root), lo)
     new_hi = np.where(crossing & (f1 < 0), np.minimum(hi, root), hi)
     bad_positive = np.zeros(len(f0), dtype=bool)

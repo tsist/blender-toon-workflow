@@ -136,7 +136,7 @@ def _execute(params, job, tools, source, actual, members):
     # user_map still reports the Scene as an image consumer. Restore the same
     # owned authoring schema before loading; do not waive image exclusivity.
     importlib.import_module(package.__name__+'.sdf_ui').register()
-    for name in ('component_ui','style_set_ui','shot_look_ui','media_render_ui'):
+    for name in ('line_boil','component_ui','style_set_ui','shot_look_ui','media_render_ui'):
         importlib.import_module(package.__name__+'.'+name).register()
     bpy.ops.wm.open_mainfile(filepath=str(source), load_ui=False, use_scripts=False)
     scene = bpy.data.scenes[params['scene']]
