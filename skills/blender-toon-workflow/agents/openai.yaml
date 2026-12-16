@@ -1,4 +1,4 @@
 interface:
   display_name: "Blender 三渲二工作流"
-  short_description: "用 Toon Workflow 制作区域着色、面部影形、二维描边、手绘重描与动作拖影"
-  default_prompt: "使用 $blender-toon-workflow 核对插件与命令行版本，在独立副本上调整三渲二效果。需要手绘重描时，检查换笔节拍、五官保护和逐帧遮挡。"
+  short_description: "用 Toon Workflow 调整色阶、面部影形、描边、手绘重描、二维拖影与速度线"
+  default_prompt: "使用 $blender-toon-workflow 核对插件和命令行版本，在独立副本上调整三渲二画面。做二维拖影时，先看原片和遮挡，再比较整段画风，复查缓存与原速效果。做手绘重描时，检查换笔节拍和五官保护。"

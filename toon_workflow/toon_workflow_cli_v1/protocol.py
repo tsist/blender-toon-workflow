@@ -10,7 +10,7 @@ import sys
 from deployment import core_directory
 sys.path.append(str(core_directory()))
 
-VERSION = "1.3.0"
+VERSION = "1.5.1"
 SCHEMA = "1.0"
 ROOT = core_directory().parents[1]
 DEFAULT_BLENDER = ROOT / "runtime/blender/releases/5.3.0/blender-5.3.0-windows-x64/blender.exe"

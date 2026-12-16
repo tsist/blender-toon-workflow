@@ -2,9 +2,14 @@
 
 这一份参考管怎么用 `blenderctl.ps1` 稳妥跑完 Toon 后台作业、接手现场 Blender 窗口里的手调改动、做好隔离保护与故障恢复，以及怎么把分层通道干净交给合成部门。
 
-## Windows 1.3.0 RC1 的手绘重描
+## Windows 1.5.1 的动作拖影和手绘重描
 
-先按[手绘重描操作说明](line-boil.md)设置独立版本目录并核对 `toon-workflow describe`。此版的 `line-boil` 负责保存重描参数和独立重开，`run` 负责联合渲染。下文记录早期发行版和完整制作环境的命令，使用前先核对对应版本实际支持的操作。
+公开仓库配套入口为 `--edition toon@1.5.1 toon-workflow`。设置独立版本目录后，先用 `describe --operation screen-smear` 或 `describe --operation line-boil` 核对当前参数。
+
+- [二维拖影与速度线](smear-art-direction.md)提供镜头分析、预计算、分区画风、保存、对照渲染和故障恢复示例。交接时一同保留 `motion_*`、`ink_*` 和原工程依赖。
+- [手绘重描](line-boil.md)提供保存重描参数和独立重开的示例。联合渲染用 `run`。
+
+下文记录早期发行版和完整制作环境中的命令。旧作业沿用原来的构建。公共版的 `discover` 不提供下文的 Toon 专项查询，操作前先核对对应入口支持的命令。
 
 ## 1. 旧版公共命令速查
 
@@ -17,7 +22,7 @@ $ctl = './blenderctl.ps1'
 & $ctl toon-workflow lighting-author --help
 ```
 
-已签收的 5.3 制作基线为 0.52.3。磁盘作业用 `--edition toon@0.52.3` 或原作业版号，历史命令形式经 `compat --toon-release <版本>` 使用。0.52.1 的旧契约在 `blender` 字段保留历史信息，当前启动宿主看 `selected_blender`。1.0.0 目前有独立候选的注册、冷读、单帧四层与复用证据，实际生产版号以公共入口即时查询和发布回执为准。 [1.0 候选范围](<work/audit/<batch>/>)
+已签收的 5.3 制作基线为 0.52.3。磁盘作业用 `--edition toon@0.52.3` 或原作业版号，历史命令形式经 `compat --toon-release <版本>` 使用。0.52.1 的旧契约在 `blender` 字段保留历史信息，当前启动宿主看 `selected_blender`。1.0.0 目前有独立候选的注册、冷读、单帧四层与复用证据，实际生产版号以公共入口即时查询和发布回执为准。
 
 | 命令 | 典型用途 |
 |---|---|
@@ -51,7 +56,7 @@ $ctl = './blenderctl.ps1'
   - 编辑：在 `run` 参数上附加样式文件描述符 `{file, expected_sha256}` 与匹配源的 `expected_author_sha256`（注意它是作者指纹，与样式 JSON 文件自身 SHA 分开填写）。
   - 结果检查：只传本域 `state` 描述符与当前 `implementation`，独立核对序列完整度、来源绑定和输出媒体。保存稿冷开另走源检查或查写入命令的独立重开回执。
 - **长作业等待与前缀恢复**：提交长渲染后用 `job wait <job_id>` 观察进度与终态；任务被取消或中途失败时，保留原作业目录与终态日志，排查原因后若源、资源与实现指纹均一致，用 `toon-workflow recover` 指向原作业的 `toon-workflow-request.json` 建立新作业，自动复用已完成且通过验证的连续前缀帧、补算剩余帧。源文件或代码有更新时，基于新快照提交全新 `run`。
-- **顶层恢复请求**：`command` 填 `toon-workflow.recover`，`params` 同时包含 `recovery: {file, expected_sha256}` 与原版 `implementation`。以父作业 `succeeded` 和 `result.ok` 作为完成依据。记录复用帧、补帧与独立读回的媒体指纹。 [实际取消与补帧](<work/audit/<batch>/>) · [顶层历史恢复](<work/audit/<batch>/>)
+- **顶层恢复请求**：`command` 填 `toon-workflow.recover`，`params` 同时包含 `recovery: {file, expected_sha256}` 与原版 `implementation`。以父作业 `succeeded` 和 `result.ok` 作为完成依据。记录复用帧、补帧与独立读回的媒体指纹。
 - **排查父拒收摘要**：遇到顶层候选冷重开拒收提示时，继续下钻阅读其关联的子 `inspect` 报错日志，再决定按独立线作者、家族回执归档还是材质绑定合同处理。
 
 ## 3. 接手现场 Blender 窗口：`viewport-session`
@@ -70,7 +75,7 @@ $ctl = './blenderctl.ps1'
 
 ### 接手已保存的 5.3 连续面影
 
-在 GUI 另存工作副本，记下源 SHA-256、场景、视图层、帧、对象及材质槽。请求内填 `edition: "0.52.3"`，槽号从 0 起，核对真实材质名和 `OBJECT` 或 `DATA`。以 `directional-face-inspect` 查当前及原始 Surface，再在副本执行 `directional-face-bind` 或 `directional-face-unbind`。变更命令加新的 `--output`，只读命令只传参数；请求的动画或结构冲突由操作回执给出。原生逐灯材质用 `native-surface-inspect` 和 `native-surface-qualify` 验资格及冷开签名。 [Snow 首绑请求](<work/audit/<batch>/>) · [回退重绑证据](<work/audit/<batch>/>) · [雨果保存稿交接](<work/audit/<batch>/>)
+在 GUI 另存工作副本，记下源 SHA-256、场景、视图层、帧、对象及材质槽。请求内填 `edition: "0.52.3"`，槽号从 0 起，核对真实材质名和 `OBJECT` 或 `DATA`。以 `directional-face-inspect` 查当前及原始 Surface，再在副本执行 `directional-face-bind` 或 `directional-face-unbind`。变更命令加新的 `--output`，只读命令只传参数；请求的动画或结构冲突由操作回执给出。原生逐灯材质用 `native-surface-inspect` 和 `native-surface-qualify` 验资格及冷开签名。
 
 ```powershell
 & $ctl --jobs-dir $jobs toon-workflow lighting-author --params $inspectRequest

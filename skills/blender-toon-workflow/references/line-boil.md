@@ -1,6 +1,6 @@
-# 手绘重描与动作拖影
+# 手绘重描与旧版骨骼连姿
 
-适用于 Windows x64 上的 Blender 5.3.0 和三渲二工作台 1.3.0 RC1。旧工程默认关闭手绘重描。先另存工作副本。这个版本与旧版共用扩展标识，试用时用独立的 Blender 用户配置。
+适用于 Windows x64 上的 Blender 5.3.0 和三渲二工作台 1.5.1。旧工程默认关闭手绘重描。先另存工作副本。这个版本与旧版共用扩展标识，试用时用独立的 Blender 用户配置。
 
 ## 先看线条
 
@@ -23,21 +23,24 @@
 - 自动分区按预设、名称和线型识别。未知或混合部位先保留保护。添加线组、物体或材质控制时，0 表示保护，1 表示全量。明确设置的材质优先于物体，其次按线组处理。手动指定可覆盖原有自动保护。
 - 选择已有的**顶点颜色遮罩**和 R、G、B 或 A 通道。按线性值 0–1 缩放，支持顶点和面角，冲突处取较小值。缺少指定颜色层的物体会被保护。不要改写模型已有颜色数据。
 - 插件优先使用原始网格对应。拓扑变化时尝试已有 UV，难以稳定对应时局部减弱。检查细分前后与 UV 接缝，尤其注意短线和大幅转身。
-- 需要动作拖影时，在姿态模式选手或脚，用**动作拖影 → 用所选骨骼**指定来源。核对网格、相机及帧段，选择轻快双姿、弧线三姿或舒展长弧，点**分析并预览**。先检查主姿势，再调拖影倍率。倍率为 0 只关闭拖影上的重描。
+- 需要在二维合成中沿运动拉开轮廓时，参阅[二维动作拖影与速度线](smear-art-direction.md)。需要旧版连姿时，在姿态模式选手或脚，用**旧版连姿 · 几何拖影 → 用所选骨骼**指定来源。核对网格、相机及帧段，选择轻快双姿、弧线三姿或舒展长弧，点**分析并预览**。先检查主姿势，再调拖影倍率。倍率为 0 只关闭拖影上的重描。
 
 ## 用公共命令行保存工作副本
 
 两个 GitHub 仓库并排放置，在 [blenderctl](https://github.com/tsist/blenderctl) 根目录打开 PowerShell 7。使用 Python 3.12 以上版本，把环境变量 `BLENDER_PATH` 设为 Blender 可执行文件的完整路径。这里使用公开仓库构建的插件清单，请勿混用相同版本号的其他构建。
 
 ```powershell
-$env:BLENDERCTL_TOON_1_3_0_BUNDLE = (Resolve-Path ../blender-toon-workflow/toon_workflow).Path
+$env:BLENDERCTL_TOON_1_5_1_BUNDLE = (Resolve-Path ../blender-toon-workflow/toon_workflow -ErrorAction Stop).Path
+$env:PYTHONUTF8 = '1'
 $ctl = './blenderctl.ps1'
-$opts = @('--blender', $env:BLENDER_PATH, '--edition', 'toon@1.3.0', 'toon-workflow')
+$opts = @('--blender', $env:BLENDER_PATH, '--edition', 'toon@1.5.1', 'toon-workflow')
 & $ctl @opts describe
 & $ctl @opts describe --operation line-boil --schema
 ```
 
-下面假设当前目录有可读的 `shot.blend`，场景和视图层名为 `Scene`、`ViewLayer`。运行前请按实际文件修改。每次创建单独的目录用于保存参数和副本。写操作会验证输入校验值，拒绝覆盖，并另起 Blender 重开检查。
+续跑 1.3.0 旧作业时，改用[原版仓库快照](https://github.com/tsist/blender-toon-workflow/tree/a0efa0a62e56e9e1797dc8fff92bf81bcfa074bf)，将 `BLENDERCTL_TOON_1_3_0_BUNDLE` 指向该版本的 `toon_workflow` 目录，并选用 `--edition toon@1.3.0`。
+
+下面假设当前目录有可读的 `shot.blend`，场景和视图层名为 `Scene`、`ViewLayer`，保存帧为 1。运行前请按实际文件修改。每次创建单独的目录用于保存参数和副本。写操作会验证输入校验值，拒绝覆盖，并另起 Blender 重开检查。
 
 ```powershell
 $src = (Resolve-Path ./shot.blend).Path

@@ -1,6 +1,6 @@
 schema_version = "1.0.0"
 id = "toon_workflow"
-version = "1.3.0"
+version = "1.5.1"
 name = "三渲二工作台"
 tagline = "色阶材质、面部影形、二维描边与线色输出"
 maintainer = "Blender AI"

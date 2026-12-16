@@ -44,10 +44,14 @@ def parser():
     tw=sub.add_parser('toon-workflow',help='explicit2D EEVEE/Pencil author domain')
     twa=tw.add_subparsers(dest='action',required=True,parser_class=Parser)
     twd=twa.add_parser('describe')
-    twd.add_argument('--operation',choices=['run','inspect','edit','recover','line-boil'])
+    twd.add_argument('--operation',choices=['run','inspect','edit','recover','line-boil','screen-smear'])
     twd.add_argument('--schema',action='store_true')
     for action in ('run','inspect','edit','recover'):
         twa.add_parser(action).add_argument('--params',type=Path,required=True)
+    ink=twa.add_parser('screen-smear',help='camera-relative 2D smear and speed lines',
+        description='Inspect, analyze, precompute, apply, preview, enable, disable, clear, save_preset, import_preset or export_preset. Use describe --operation screen-smear for fields.')
+    ink.add_argument('--params',type=Path,required=True,help='UTF-8 JSON with file, expected_sha256, optional context and request')
+    ink.add_argument('--output',type=Path,help='new absolute .blend for writes. No output for inspect, analyze, preview or export_preset')
     boil=twa.add_parser('line-boil', help='inspect or save hand-redrawn line settings in a new blend')
     boil.add_argument('--params',type=Path,required=True,
                       help='JSON with file, expected_sha256, context {scene, view_layer, frame}, and request')
@@ -350,15 +354,23 @@ def main(argv=None):
             if args.background or args.compact:raise Failure('INVALID_REQUEST','Discovery does not start a job')
             from line_boil_command import describe_contract
             from toon_workflow_public import describe
-            if args.operation == 'line-boil':
+            from screen_smear_command import describe_contract as ink_contract
+            if args.operation == 'screen-smear':
+                report = ink_contract(schema=args.schema)
+            elif args.operation == 'line-boil':
                 report = describe_contract(schema=args.schema)
             else:
                 report = describe(args.operation,args.schema)
                 if not args.schema:
                     report['operations'].append('line-boil')
                     report['fields']['line-boil'] = describe_contract()['fields']
+                    report['operations'].append('screen-smear')
+                    report['fields']['screen-smear'] = ink_contract()['fields']
             print(json.dumps(report,ensure_ascii=False,allow_nan=False))
             return 0
+        if args.command == 'toon-workflow' and args.action == 'screen-smear':
+            from screen_smear_command import main as run_ink
+            return run_ink(args)
         if args.command == 'toon-workflow' and args.action == 'line-boil':
             from line_boil_command import main as run_line_boil
             return run_line_boil(args)

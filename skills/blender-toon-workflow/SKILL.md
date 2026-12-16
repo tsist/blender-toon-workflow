@@ -1,30 +1,35 @@
 ---
 name: blender-toon-workflow
-description: 使用统一 Toon Workflow 插件与公共 blenderctl 制作和精修三渲二风格，涵盖区域着色与混合 PBR、风格化伪厚涂 4K 身体贴图与手足蚌壳 UV/指甲高光、面部 SDF 影形、头部与颈身法向、头发高光、Blender 5.3 实时眉眼透发、色阶配色与口腔舌影、二维视口描边、手绘重描（line boil）、动作拖影、镜头修形、环绕预览、5.3 视口防黑屏交付与后台线稿通道输出。接到角色或场景三渲二风格化、风格化皮肤贴图与手足 UV 优化、眉眼透发配置、拍三换笔、停笔控制、描边防抖清噪排错或输出独立线色通道交下游合成时使用。
+description: 使用统一 Toon Workflow 插件与公共 blenderctl 制作和精修三渲二风格，涵盖区域着色与混合 PBR、风格化伪厚涂 4K 身体贴图与手足蚌壳 UV/指甲高光、面部 SDF 影形、头部与颈身法向、头发高光、Blender 5.3 实时眉眼透发、色阶配色与口腔舌影、二维视口描边、手绘重描（line boil）、按画面相对运动生成的二维拖影与速度线、镜头修形、环绕预览、5.3 视口防黑屏交付与后台线稿通道输出。接到角色或场景三渲二风格化、风格化皮肤贴图与手足 UV 优化、眉眼透发配置、套用或混搭运动画风、拍三换笔、停笔控制、描边防抖清噪排错或输出独立线色通道交下游合成时使用。
 metadata:
-  version: "1.3.0"
+  version: "1.5.1"
 ---
 
 # Blender 三渲二工作流
 
-使用 Windows Blender 5.3.0 和 Toon Workflow 1.3.0 RC1 时，先读[手绘重描与动作拖影](references/line-boil.md)。旧工程默认关闭重描，保留原版作业和源文件。历史版和完整制作环境的专项命令只在对应版本可用，先用当前命令行核对。
+在 Windows x64、Blender 5.3.0（构建 `02f0899d78e3`）上使用 Toon Workflow 1.5.1。按需求选择入口。
+
+- **二维动作拖影与速度线**用 [整段画风与原速审片](references/smear-art-direction.md) 的 `screen-smear`。按相机画面中的相对运动处理场景、角色与物体，可单独调整三类画风。
+- **手绘重描**用 `line-boil` 调节[换笔、分区和停笔](references/line-boil.md)。旧版骨骼连姿在同页的独立折叠区。旧作业保留原来版本和源文件。
 
 本技能负责把定稿角色、道具或镜头做成可控的三渲二画面与独立线稿通道，属于 [渲染与风格化部门](https://github.com/tsist/blender-ai-workflow/blob/main/skills/blender-work-methodology/references/departments/render.md)。工作聚焦着色、影形、描边、镜头修形与联合输出，保留上游传入的原网格、UV、法向、权重、形态键、骨架与动作；公共 CLI 的批次目录、SHA 校验与长作业等待见 [blender-cli](https://github.com/tsist/blenderctl/blob/main/skills/blender-cli/SKILL.md)。
 
 ## 第一步：查真实入口，摸清场景与分层
 
-在 [blenderctl](https://github.com/tsist/blenderctl) 公共仓库根目录运行，假设两个仓库并排存放，`BLENDER_PATH` 是 Blender 可执行文件的完整路径。
+将 [blenderctl](https://github.com/tsist/blenderctl) 和 [blender-toon-workflow](https://github.com/tsist/blender-toon-workflow) 两个配套版本的仓库并排放置，在 `blenderctl` 根目录打开 PowerShell 7。使用 Python 3.12 或更高版本，将 `BLENDER_PATH` 设为 Blender 可执行文件的完整路径。使用公开构建对应的插件清单。
 
 ```powershell
 $ctl = './blenderctl.ps1'
-$env:BLENDERCTL_TOON_1_3_0_BUNDLE = (Resolve-Path ../blender-toon-workflow/toon_workflow).Path
-$opts = @('--blender', $env:BLENDER_PATH, '--edition', 'toon@1.3.0', 'toon-workflow')
+$env:BLENDERCTL_TOON_1_5_1_BUNDLE = (Resolve-Path ../blender-toon-workflow/toon_workflow -ErrorAction Stop).Path
+$env:PYTHONUTF8 = '1'
+$opts = @('--blender', $env:BLENDER_PATH, '--edition', 'toon@1.5.1', 'toon-workflow')
 & $ctl @opts describe
 & $ctl @opts describe --operation line-boil --schema
-& $ctl @opts line-boil --help
+& $ctl @opts describe --operation screen-smear --schema
+& $ctl @opts screen-smear --help
 ```
 
-当前版本提供 `describe`、`line-boil`、`run`、`inspect`、`edit` 和 `recover`。早期的 0.52.1、0.52.3 和 1.0.1 作业保留原版实现与原目录。其他历史操作见[命令行与合成交接](references/cli-ops-and-handoff.md)。
+公开版的 `--edition toon@1.5.1 toon-workflow` 支持 `describe`、`screen-smear`、`line-boil`、`run`、`inspect`、`edit` 和 `recover`。下文着色、描边和分层交付中列出的其他专项命令来自完整制作环境，仅在对应版本提供这些命令时使用。详见[命令行与合成交接](references/cli-ops-and-handoff.md)。
 
 建好独立批次目录并在工作副本上只读摸底，留好源文件对照：
 
@@ -55,13 +60,19 @@ $opts = @('--blender', $env:BLENDER_PATH, '--edition', 'toon@1.3.0', 'toon-workf
 
 详见 [Blender 5.3 番剧级角色全链路实战方法论](references/blender53-anime-character-methodology.md)、[面部 SDF、头部法向与上下光检查](references/face-sdf-and-normals.md) 与 [头发高光、眼层与发束明暗](references/hair-and-eye-craft.md)。
 
-## 第四步：设置二维描边、线色与镜头修形
+## 第四步：设置动作拖影、二维描边、线色与镜头修形
+
+**需要二维动作拖影时**，按[整段画风与原速审片](references/smear-art-direction.md)先看动画原片，找出发力、换向、遮挡和接触点。预计算一次，再从同一副本比较各分区画风。只调二维后期和整段参数，保留原动作、原始网格与求值网格。避免逐帧补画、复制旧姿势或加三维尾片。
+
+- 大幅张掌挥动时，沿前臂、可见袖口色带和掌缘读一条逐渐收薄的弧。袖口先收，掌尖再收。看袖下是否分叉、冒暗刺或把肤色带回原袖。最快一拍可以合指，减速要恢复原手。
+- 全身跟拍要对照相邻两拍的小手、交叉双手各自的来向和近远景速度。前踢要看鞋底拼色、支撑脚和落地消散。持物要保住握点。
+- 原速同屏对照后再放大排查。交付推荐片、对照片、可编辑副本、关联缓存及复用预设，说明实际审看片段和未核实处。
 
 先查清当前工程是 `BASIC` 还是 `PRESET` 线模式，顺着现有作者做最小增量修改，保留原模型顶点绘制与锐边（Mark Sharp）。
 
-**需要手绘重描时**，先在独立副本的描边页启用。默认拍三，预设模式一键分区。先确认五官与透发线稳住，再调弧度和笔压。通过停笔区间保持笔形，动作与遮挡仍逐帧更新。拖影继承源部位并减弱。对静止姿势按第 1、2、4、1 帧的顺序取样，检查换笔和乱序复现，再看转头、遮挡与变焦。[分区、遮罩和保存示例](references/line-boil.md)
+**需要手绘重描时**，先在独立副本的描边页启用。默认拍三，预设模式一键分区。先确认五官与透发线稳住，再调弧度和笔压。通过停笔区间保持笔形，动作与遮挡仍逐帧更新。旧版连姿线条继承源部位并减弱，二维动作拖影的速度线与消散单独调整。对静止姿势按第 1、2、4、1 帧的顺序取样，检查换笔和乱序复现，再看转头、遮挡与变焦。[分区、遮罩和保存示例](references/line-boil.md)
 
-1. **调线宽、线组与笔刷（含内置 MYGO / MU 描边预设）**：MU 角色统一标定描边优先直接套用插件内置预设库（N 面板 `描边/着色 → 三渲二预设库`，或公共 CLI `toon-workflow outline-preset` 支持 `list/detect/inspect/apply/save`，内置 `mygo_mu_1080p_standard` 有界防挤占防消失与 `mygo_mu_1080p_fast_batch` 高速批渲两档，并同库管理 `cel3_mygo_standard` 材质预设）；整体静态线宽走 `toon-workflow edit`（`BASIC`）；多线组、选择器、边源、像素线宽、线模板与渲染元素走 `toon-workflow viewport-lines`；笔刷形态、虚线、链角度与映射衰减走 `toon-workflow brush-settings`。
+1. **调线宽、线组与笔刷（含内置 MYGO / MU 描边预设）**：MU 角色统一标定描边优先直接套用插件内置预设库（N 面板 `描边/着色 → 三渲二预设库`，或完整制作环境中的 `toon-workflow outline-preset` 支持 `list/detect/inspect/apply/save`，内置 `mygo_mu_1080p_standard` 有界防挤占防消失与 `mygo_mu_1080p_fast_batch` 高速批渲两档，并同库管理 `cel3_mygo_standard` 材质预设）；整体静态线宽走 `toon-workflow edit`（`BASIC`）；多线组、选择器、边源、像素线宽、线模板与渲染元素走 `toon-workflow viewport-lines`；笔刷形态、虚线、链角度与映射衰减走 `toon-workflow brush-settings`。
 2. **配材质线色与五官短线**：用 `viewport-lines edit-line-material` 按 `AUTHOR_RGB`、`NODE_RGBA` 或 `UV_IMAGE` 协调墨色；鼻嘴短线缺失时用 `freestyle_edge` 自主选边组补回单一轮廓，再用局部 `CORNER` R 属性减掉重复碎线。
 3. **接手视口手调与导出线稿**：用户在 Blender 窗口调好描边或笔刷后，用 `toon-workflow viewport-session` 同步草稿、选取影形控制点并接收工作副本；导出 `EPS`/`AIEPS` 矢量线稿走 `toon-workflow vector-output`。
 4. **按机位挂镜头修形**：特写或斜侧镜需微调透视轮廓时，用 `viewport-lines edit-workbench-correction` 保存逐相机修形方案，虎牙等附属件绑定无修形动态参考以防二次变形。
@@ -74,7 +85,7 @@ $opts = @('--blender', $env:BLENDER_PATH, '--edition', 'toon@1.3.0', 'toon-workf
 
 1. **固定机位拆变量**：用同一半身持物镜头依次做只转头、只移主光、只开关副光。对照角色脸颈、眼发、衣料和道具。用环绕图集定位斜角、纯顶底及背缝疑点，再实渲疑点的邻角。
 2. **按实际配置交接通道**：原生媒体艺术线使用 `OpticalLine`，不透明相关采样使用 `BeautyLineInteraction`。两路均交 `Beauty`、`Line`、`Combined`。续跑传原持久请求和同版 `implementation`，并核对复用帧和补帧。
-3. **连续播放、视口防黑屏、零脚本氛围切换与冷重开**：审查目标分辨率下的脸影跳变、短线断裂、错误遮挡和高光闪烁；5.3 交付前同步核对场景灯视口可见、材质预览 `use_scene_lights/world` 双开与共享零侵入无灯/Cycles 保底分支、全零 RetopoFlow 属性与负权重清理，以及删改材质/对象名后 `preset_text` 线稿配置同步。资产内置使用说明（`.md`）、普通灯光兜底/无灯底色预览滑杆与多氛围预设（纯 `.json`，如 `千早爱音-四氛围预设配置.json`）统一由插件 `asset_viewport_helper` 在 **`T·三渲二 → 着色 → 资产视口辅助与氛围切换`** 直接驱动，严禁再把切换逻辑塞进自启 `.py` 脚本导致打开工程触发安全弹窗。独立进程重开同一交付稿，核对零脚本提示、依赖、原数据保护与代表帧，再按约定等级填写 G1–G5。
+3. **连续播放、视口防黑屏、零脚本氛围切换与冷重开**：审查目标分辨率下的脸影跳变、短线断裂、错误遮挡和高光闪烁；5.3 交付前同步核对场景灯视口可见、材质预览 `use_scene_lights/world` 双开与共享零侵入无灯/Cycles 保底分支、全零 RetopoFlow 属性与负权重清理，以及删改材质/对象名后 `preset_text` 线稿配置同步。资产内置使用说明（`.md`）、普通灯光兜底/无灯底色预览滑杆与多氛围预设（纯 `.json`，如 `氛围预设.json`）统一由插件 `asset_viewport_helper` 在 **`T·三渲二 → 着色 → 资产视口辅助与氛围切换`** 直接驱动，严禁再把切换逻辑塞进自启 `.py` 脚本导致打开工程触发安全弹窗。独立进程重开同一交付稿，核对零脚本提示、依赖、原数据保护与代表帧，再按约定等级填写 G1–G5。
 
 详见 [参考校准、镜头修形、环绕检查与排错闭环](references/calibration-shots-and-qa.md) 与 [公共 CLI 执行、现场接手、恢复与合成交接](references/cli-ops-and-handoff.md)。
 
@@ -92,11 +103,11 @@ $opts = @('--blender', $env:BLENDER_PATH, '--edition', 'toon@1.3.0', 'toon-workf
 
 无后期静帧直接交用户做**审看②（最终帧）**；需调色、辉光景深或线色叠合的镜头移交 [blender-compositing](https://github.com/tsist/blender-compositing-workflow/blob/main/skills/blender-compositing/SKILL.md)。
 
-## 例子：给角色做三渲二着色与描边，出线稿交合成
+## 完整制作环境示例：给角色做三渲二着色与描边，出线稿交合成
 
 接到任务：「把 `work/hero/shot04_lit.blend` 里的主角切到动画赛璐璐风，保留房间背景原生 PBR，出 `1..12` 帧多层 EXR 线色通道交合成部门做辉光叠合。」
 
-1. **摸底**：建 `work/audit/<batch>/`，算源工程 SHA256。跑 `discover --product toon`、`toon-workflow describe` 与 `toon-workflow inspect`，摸清主角 6 个已用槽、面部 UV 和房间 PBR 槽位。
+1. **摸底**：新建本次工作目录，算源工程 SHA256。跑 `toon-workflow describe` 与 `toon-workflow inspect`，摸清主角 6 个已用槽、面部 UV 和房间 PBR 槽位。
 2. **区域着色**：用 `surface-slot` 给主角皮肤、头发与衣物施加 `CEL3` 色表，用 `finish-slot` 给金属扣加弱边缘光；房间建筑槽全部保持原样。
 3. **调头脸与高光**：用 `sdf-face` 核对脸部前投 UV 与入影阈值，收稳鼻颊交界；用 `surface-slot` 挂载单一受光月牙高光遮罩与固定发影 B，核实落点贴合发束走向。
 4. **调描边与线色**：用 `viewport-lines` 配置 `PRESET` 皮肤/头发/衣物线组、固定像素线宽与 `AUTHOR_RGB` 协调墨色，启用 `freestyle_edge` 自主组保住短鼻线与完整嘴线，输出设为多层线性 EXR。
@@ -105,6 +116,8 @@ $opts = @('--blender', $env:BLENDER_PATH, '--edition', 'toon@1.3.0', 'toon-workf
 
 ## 参考
 
+- [二维动作拖影与速度线](references/smear-art-direction.md)
+- [手绘重描和旧版连姿](references/line-boil.md)
 - [Blender 5.3 番剧级角色三渲二全链路实战方法论](references/blender53-anime-character-methodology.md)
 - [风格化身体 4K PBR、手足蚌壳 UV、指甲高光与 5.3 视口交付](references/body-uv-stylized-pbr-and-delivery.md)
 - [区域着色、风格组件与混合 PBR](references/shading-slots-and-styles.md)
@@ -113,4 +126,4 @@ $opts = @('--blender', $env:BLENDER_PATH, '--edition', 'toon@1.3.0', 'toon-workf
 - [二维描边、笔刷、线色与线模板](references/lines-brushes-and-ink.md)
 - [参考校准、镜头修形、环绕检查与排错闭环](references/calibration-shots-and-qa.md)
 - [公共 CLI 执行、现场接手、恢复与合成交接](references/cli-ops-and-handoff.md)
-- [文档契约、历史版本与审计索引](references/sources.md)
+- [文档契约与历史版本](references/sources.md)
