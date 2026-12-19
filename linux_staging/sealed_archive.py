@@ -12,7 +12,7 @@ import platform
 import sys
 from zipfile import ZipFile
 
-from .build_candidate import STAGE
+from .build_candidate import STAGES
 
 
 class ArchiveSnapshot:
@@ -45,7 +45,7 @@ class ArchiveSnapshot:
             if fcntl.fcntl(fd, get_seals) & required != required:
                 raise RuntimeError('Kernel did not apply the full write-seal set')
             self._image.seek(0)
-            if file_digest(self._image, 'sha256').hexdigest() != STAGE:
+            if file_digest(self._image, 'sha256').hexdigest() not in STAGES:
                 raise ValueError('Sealed image does not match the qualified staging archive')
             self._zip = ZipFile(self._image)
         except BaseException:

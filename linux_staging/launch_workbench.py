@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Run a protected Linux Toon 1.0.1 workbench operation on a verified snapshot.
+"""Run a protected Linux Toon workbench operation on a verified snapshot.
 
 This launcher does not enable an unprotected or system Blender extension.
 """
@@ -15,13 +15,13 @@ from pathlib import Path, PurePosixPath
 import stat
 import subprocess
 import sys
+from build_candidate import STAGES
 from workbench.vector_overlay import TARGET, qualify
 from zipfile import ZipFile
 
 HERE = Path(__file__).resolve().parent
 BP = '/home/toon/blender'
 PACKAGE = BP+'/extensions/user_default/toon_workflow'
-DIST = 'dd14ddf5819c00ad8fed5ddc5673421ac1c029551b4f6ce2b817a9f2380cd8b4'
 OVERLAY = '''\n\nif os.name == "posix":\n    from ._linux_mount_guard import MountFileGuard as FileGuard\n'''
 _MIB = 1024 * 1024
 
@@ -44,17 +44,20 @@ def read_source(path, expected, cap):
         if not stat.S_ISREG(info.st_mode) or not 0<info.st_size<=cap:
             raise ValueError('Snapshot source is not an ordinary file or exceeds its size limit')
         raw=file.read(cap+1)
-    if len(raw)!=info.st_size or digest(raw)!=expected:
+    allowed = (expected,) if isinstance(expected, str) else expected
+    if len(raw)!=info.st_size or digest(raw) not in allowed:
         raise ValueError('Snapshot source SHA-256 differs')
     return raw
 
 
 def manifest_payload(raw):
-    if digest(raw)!=DIST:
+    release = STAGES.get(digest(raw))
+    if release is None:
         raise ValueError('Linux workbench requires the exact reviewed staging archive')
+    version, count = release
     with ZipFile(io.BytesIO(raw)) as z:
         rows=z.infolist()
-        if len(rows)!=461 or len(set(x.filename for x in rows))!=461 or sum(x.file_size for x in rows)>20*_MIB:
+        if len(rows)!=count or len(set(x.filename for x in rows))!=count or sum(x.file_size for x in rows)>20*_MIB:
             raise ValueError('Unqualified archive inventory')
         for row in rows:
             p=PurePosixPath(row.filename)
@@ -62,7 +65,7 @@ def manifest_payload(raw):
                 raise ValueError('Unqualified archive member')
         originals={row.filename:z.read(row) for row in rows}
     manifest=json.loads(originals['bundle.json'])
-    if manifest.get('version')!='1.0.1' or manifest.get('schema')!='toon-unified-bundle.v1' or {k:digest(v) for k,v in originals.items() if k!='bundle.json'}!=manifest['files']:
+    if manifest.get('version')!=version or manifest.get('schema')!='toon-unified-bundle.v1' or {k:digest(v) for k,v in originals.items() if k!='bundle.json'}!=manifest['files']:
         raise ValueError('Archive does not match the bundled inventory')
     payload=dict(originals)
     payload['_bundle_fileguard.py']+=OVERLAY.encode()
@@ -142,7 +145,7 @@ def execute(args):
     blender=canonical(args.blender,True)
     if not (blender/'blender').is_file():
         raise ValueError('Select the directory containing the pinned Blender executable')
-    raw=read_source(args.stage,DIST,12*_MIB)
+    raw=read_source(args.stage,STAGES,12*_MIB)
     payload=manifest_payload(raw)
     args.output=Path(os.path.abspath(args.output))
     if canonical(args.output.parent,True)!=args.output.parent:
@@ -161,7 +164,7 @@ def execute(args):
     args.output.mkdir(mode=0o700,exist_ok=False)
     request={'operation':args.operation,'object':args.object,'slot':args.slot,
              'template':args.template,'source_sha256':args.sha256,
-             'payload_sha256':digest(payload['bundle.json'])}
+             'payload_sha256':digest(payload['bundle.json']), 'edition':STAGES[digest(raw)][0]}
     if args.operation == 'inspect-author':
         request.update(scene=args.scene, view_layer=args.view_layer,
                        source_file=str(canonical(args.source)), output_dir=str(args.output),
