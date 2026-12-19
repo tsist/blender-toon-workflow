@@ -1,16 +1,15 @@
 # Linux x64 staging: not an installable workbench release
 
-This procedure is pinned to the original 1.0.1 source tree. The separate
+The packer accepts exact 1.0.1 and 1.5.1 source archives. The separate
 candidate uses a locally compiled Linux outline engine and explicit loader
 ownership. Linux releases remain **blocked**: the interactive add-on and its
 worker assume that package files and their names stay protected during use.
 The staging build preserves their registration guard. A successful build,
 extension metadata check, describe command, or ELF test is not an enable pass.
 
-Start from a separate checkout of [the reviewed 1.0.1 revision](https://github.com/tsist/blender-toon-workflow/tree/231ab231bf763817912d0335746336e537ffeef6) on the **qualified** toolchain. Check the revision before building. Keep the original validated inputs and all archive checks. The default branch now builds Windows 1.3.0 RC1, which cannot replace the pinned stock ZIP.
+For 1.5.1 use this checkout with the same public release files as upstream revision `f4f98b62`. For 1.0.1 use the [reviewed source tree](https://github.com/tsist/blender-toon-workflow/tree/231ab231bf763817912d0335746336e537ffeef6) to build the stock ZIP. Both editions use the same qualified native library. The packer matches the stock, native and final Linux archive against fixed SHA-256 values; it does not enroll inputs.
 
 ```sh
-test "$(git rev-parse HEAD)" = 231ab231bf763817912d0335746336e537ffeef6 || exit 1
 export PYTHONDONTWRITEBYTECODE=1
 work=$(mktemp -d)
 python build.py "$work/windows.zip"
@@ -51,7 +50,7 @@ The experimental `sealed_archive.ArchiveSnapshot` reads only members of this
 pinned Linux archive. It copies bounded input to a non-executable memfd,
 applies and checks irreversible kernel write/grow/shrink seals, then verifies
 the sealed bytes. The qualification test replaces and removes the source test
-copy, checks all 461 members, exercises denied kernel writes and size changes,
+copy, checks all archive members (461 or 486 by edition), exercises denied kernel writes and size changes,
 and checks the members again. This component requires Linux x86_64 with
 non-executable memfd support and is **not connected to the production importer**.
 

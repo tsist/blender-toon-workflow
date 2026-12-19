@@ -34,7 +34,7 @@ def setup(request):
     pkg=importlib.import_module(module)
     domain=importlib.import_module(module+'.toon_workflow_addon')
     candidate=importlib.import_module(module+'.toon_viewport_preview._candidate_runtime')
-    require(Path(pkg.__file__).resolve().parent==root and domain.__version__=='1.0.1' and domain._active and domain._owned,
+    require(Path(pkg.__file__).resolve().parent==root and domain.__version__==request['edition'] and domain._active and domain._owned,
             'Incomplete or mismatched Toon registration')
     native=candidate._owner._active.runtime.dll
     require(native._name==str(root/'toon_viewport_preview/_native_runtime/bin/libtoon_outline_core.so')
@@ -205,7 +205,7 @@ def main():
     r=json.loads(Path('/input/request.json').read_text())
     module,domain,rt,native,root=setup(r)
     out={'operation':r['operation'],'status':'passed','blender_build':bpy.app.build_hash.decode(),
-         'payload_sha256':r['payload_sha256'],'addon':'1.0.1','rendered':False,'gui_verified':False}
+         'payload_sha256':r['payload_sha256'],'addon':domain.__version__,'rendered':False,'gui_verified':False}
     if r['operation']=='check':
         require(all(os.statvfs(path).f_flag & os.ST_RDONLY for path in
                     [root,*[p for p in root.parents if p.is_relative_to('/home/toon')]]),

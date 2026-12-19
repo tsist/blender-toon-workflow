@@ -1,7 +1,7 @@
 # Protected Linux workbench (Blender 5.3.0)
 
 This source candidate adds a dedicated background entry for the exact Toon
-1.0.1 Linux staging package. Do not install the staging ZIP directly from
+1.0.1 or 1.5.1 Linux staging package. Do not install the staging ZIP directly from
 Blender Preferences. The normal Windows ZIP, Windows protection, and old
 jobs remain unchanged. This route is tested on Linux x86-64 with bubblewrap
 and the pinned Blender build `02f0899d78e3`; it does not change host profiles.
@@ -39,8 +39,12 @@ The worker opens a sealed copy of the self-contained source, reads the saved
 author controls, and writes `toon-author.json` and `toon-workflow-report.json`.
 The launcher rereads the source and both outputs and verifies the canonical
 author fingerprint before writing the final `workbench.json` receipt. Use this
-entry point for Linux 1.0.1 author inspection. External assets and historical
+entry point for protected Linux author inspection. External assets and historical
 geometry-backed Toon state require a separate workflow.
+
+For 1.5.1 the expected Linux ZIP is
+`35675d537aba0f056f1db234d72fce3778cf4e932d361593cdb4c8a402332474`
+(486 members). The worker validates the registered edition and reports the loaded version.
 
 The protected workbench can also author the shipped fast outline preset and
 read it back as EPS from a separately reopened candidate:
