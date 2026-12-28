@@ -15,7 +15,7 @@
 
 ## 公共入口和完整示例
 
-将 [blenderctl](https://github.com/tsist/blenderctl) 和 [blender-toon-workflow](https://github.com/tsist/blender-toon-workflow) 两个配套仓库并排放置。在 `blenderctl` 根目录打开 PowerShell 7，使用 Python 3.12 或更高版本，把 `BLENDER_PATH` 设为 Blender 可执行文件的完整路径。公开版命令行校验公开构建的插件清单，不能混用同版本号的其他构建。
+将 [blenderctl](https://github.com/tsist/blenderctl) 和 [blender-toon-workflow 1.5.1](https://github.com/tsist/blender-toon-workflow/tree/f4f98b62ba3e208bad2afbfb30652438c5207991) 两个配套仓库并排放置。在 `blenderctl` 根目录打开 PowerShell 7，使用 Python 3.12 或更高版本，把 `BLENDER_PATH` 设为 Blender 可执行文件的完整路径。公开版命令行校验公开构建的插件清单，不能混用同版本号的其他构建。
 
 准备自己的 `shot.blend`，放在当前目录或修改下方的 `$src`。选择一个已保存的短动画，使用本地可编辑场景、有效相机、EEVEE 或 Cycles、单视图正交或透视投影，关闭渲染边界。若原合成含启用的文件输出节点，请先在工作副本中旁路。示例按保存的帧段运行，长镜头先缩短 `$shot` 中的区间，确认磁盘空间与渲染耗时。
 
@@ -23,7 +23,7 @@
 
 ```powershell
 $ctl = './blenderctl.ps1'
-$env:BLENDERCTL_TOON_1_5_1_BUNDLE = (Resolve-Path ../blender-toon-workflow/toon_workflow -ErrorAction Stop).Path
+$env:BLENDERCTL_TOON_1_5_1_BUNDLE = (Resolve-Path ../blender-toon-workflow-1.5.1/toon_workflow -ErrorAction Stop).Path
 $env:PYTHONUTF8 = '1'
 $opts = @('--blender', $env:BLENDER_PATH, '--edition', 'toon@1.5.1', 'toon-workflow')
 & $ctl @opts describe --operation screen-smear

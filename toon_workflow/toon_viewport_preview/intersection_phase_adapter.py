@@ -297,6 +297,10 @@ def _project(world, full_mvp, width, height):
         clip = homogeneous @ full_mvp.T
         w = np.array(clip[:, :, 3], dtype=np.float64, copy=True)
         _need(bool(np.isfinite(clip).all()), "full-MVP clip coordinates must be finite")
+        from ._object_core.analytic_visibility import _live_projection
+        if _live_projection.get():
+            from .boundary_sources import viewport_metric_w
+            w = viewport_metric_w(clip, full_mvp)
         _need(bool((w > 0).all()), "both original full-MVP w values must be finite and positive")
         ndc = clip[:, :, :2] / w[:, :, None]
         # Identical handedness to the boundary/source-Alpha full-source path:

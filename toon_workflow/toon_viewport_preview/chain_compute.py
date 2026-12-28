@@ -1,6 +1,13 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Pure owned-array phase operation; no bpy/RNA/GPU imports or closures."""
+from contextvars import ContextVar
 import numpy as np
+
+# Only the calling worker owns this frame. Keep wait handles outside
+# the pure array payload, scope the join to this exact top-level request.
+_ix_p_context = ContextVar('private_ix_p',default=None)
+_pending_masks = ContextVar('pending_object_masks',default=None)
+_prepared_contact = ContextVar('prepared_line_contacts',default=None)
 from .material_arrays import phase_palette_columns
 from .array_phase import boundary_snapshot as _array_boundary_snapshot
 from .boundary_sources import BoundarySourceError, build_boundary_sources
@@ -14,6 +21,8 @@ def compute_snapshot(payload,checkpoint,*,_pose=None):
     batches=payload['plan'].get('line_batches')
     if batches is not None:
         results=[]
+        pending=_pending_masks.get()
+        staged=[] if pending is not None and pending[0] is payload else None
         for batch in batches:
             ids=set(batch['groups']);sub=dict(payload);plan=dict(payload['plan']);sub['plan']=plan
             plan.pop('line_batches',None);plan['groups']=[g for g in plan['groups'] if g['id'] in ids]
@@ -25,7 +34,22 @@ def compute_snapshot(payload,checkpoint,*,_pose=None):
             ix=dict(payload['intersection']);sub['intersection']=ix
             if ix.get('plan') is not None:
                 ix['plan']=dict(ix['plan'],groups=[g for g in ix['plan']['groups'] if g['id'] in ids])
-            results.append(compute_snapshot(sub,checkpoint,_pose=_pose))
+            if staged is None:
+                results.append(compute_snapshot(sub,checkpoint,_pose=_pose))
+            else:
+                # Intersection ownership uses triangles, camera and rules,
+                # independently of object-edge masks. Keep Line order.
+                staged.append((sub,compute_intersection_phases(sub,checkpoint,_pose=_pose)))
+        if staged is not None:
+            ix_p=_ix_p_context.get()
+            if ix_p is not None:ix_p.stage(staged)
+            pending[1]()
+            for sub,contacts in staged:
+                token=_prepared_contact.set((sub,contacts))
+                try:
+                    results.append(compute_snapshot(sub,checkpoint,_pose=_pose))
+                finally:
+                    _prepared_contact.reset(token)
         result=dict(boundary={},intersection={},enabled_actuals=[],intersection_enabled_actuals=[],
             intersection_requested_actuals=[],reports=[],source_summary=dict(lines=len(results)),weld=None,
             intersection_status=dict(state='ready',reason='independent Line phase domains'),
@@ -49,7 +73,9 @@ def compute_snapshot(payload,checkpoint,*,_pose=None):
         result=dict(boundary={},enabled_actuals=[],reports=[],
                     source_summary=dict(boundary='not requested; source builder skipped'),weld=None)
         if include_arc:result['boundary_arc']={}
-    intersections=compute_intersection_phases(payload,checkpoint,_pose=_pose)
+    staged=_prepared_contact.get()
+    intersections=(staged[1] if staged is not None and staged[0] is payload else
+                   compute_intersection_phases(payload,checkpoint,_pose=_pose))
     result.update(intersection=intersections['lookup'],
         intersection_enabled_actuals=intersections['enabled_actuals'],
         intersection_requested_actuals=intersections['requested_actuals'],
@@ -86,7 +112,9 @@ def _material_indices(names):
         # Geometry captures store strings. Preserve np.unique semantics for
         # other input types, including any user-defined object comparisons.
         if names.dtype.kind == 'U' or (names.dtype.kind == 'O' and all(type(name) is str for name in names)):
-            starts = np.r_[0, np.flatnonzero(names[1:] != names[:-1]) + 1]
+            from .material_arrays import _runs_ai
+            starts = _runs_ai(names)
+            if starts is None:starts = np.r_[0, np.flatnonzero(names[1:] != names[:-1]) + 1]
             if len(starts) * 4 < len(names):
                 palette, run_ids = np.unique(names[starts], return_inverse=True)
                 lengths = np.diff(np.r_[starts, len(names)])
@@ -126,7 +154,7 @@ def _compute_boundary_snapshot(payload,checkpoint,*,include_arc=False,pose):
         settings=payload['settings'],capture_id=payload['capture_id'],actual_registry=payload['actual_registry'],
         weld_requests=payload['weld_requests'],include_linker_sources=True,checkpoint=checkpoint,
         enabled_actuals={actual for actual,row in controls.items() if row['boundary_enabled']},
-        projection_profile='positive_w_unclipped',_captured_rows=pose)
+        projection_profile=('viewport_chain' if payload.get('viewport_chain_metric') else 'positive_w_unclipped'),_captured_rows=pose)
     table=built['sources'];rows=built['linker_sources'];selected=[];keys=[];rules={}
     world_endpoints = {}
     weld_domains = {}

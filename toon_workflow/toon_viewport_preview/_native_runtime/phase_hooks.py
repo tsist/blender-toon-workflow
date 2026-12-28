@@ -10,6 +10,20 @@ import numpy as np
 from .viewport.cancel_request.ticket import native_cancel_address
 
 
+def _phase_ids(keys, live):
+    # np.unique(axis=0) uses a structured lexicographic sort. Two
+    # non-negative 32-bit labels fit in an unsigned word in the same order.
+    if (live and len(keys) and keys.dtype.kind in 'iu'
+            and int(keys.min()) >= 0 and int(keys.max()) <= 0xffffffff):
+        packed = keys[:,0].astype(np.uint64)
+        packed <<= 32
+        packed |= keys[:,1].astype(np.uint64)
+        vertices,codes = np.unique(packed,return_inverse=True)
+        return len(vertices),codes.ravel()
+    vertices,codes = np.unique(keys,axis=0,return_inverse=True)
+    return len(vertices),codes.ravel()
+
+
 def install(pencil, dll, stack, token, metrics):
     from unittest.mock import patch
     from .stream.style_hooks import _bind_legacy
@@ -100,13 +114,14 @@ def install(pencil, dll, stack, token, metrics):
     # Reuse the frozen selection and duplicate tie-breaker verbatim, replacing only
     # its materialization of string IDs and per-half-edge policy dictionaries.
     from . import _phase_recompile as helper
+    live = pencil('_object_core.analytic_visibility')._live_projection
     def batch(reps, endpoints, rank, xy, forward, authored):
         keys = np.column_stack((np.repeat(rank[reps],2),endpoints[reps].ravel()))
-        vertices,codes = np.unique(keys,axis=0,return_inverse=True)
+        count,codes = _phase_ids(keys,live.get())
         points = xy[reps].copy()
         reverse = ~forward[reps]
         points[reverse] = points[reverse,::-1]
-        value = calculate(codes,np.arange(len(reps),dtype=np.int32),points,len(vertices),authored,True)
+        value = calculate(codes,np.arange(len(reps),dtype=np.int32),points,count,authored,True)
         if value is None:
             return None
         delta = points[:,1]-points[:,0]

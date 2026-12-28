@@ -21,8 +21,22 @@ class PlanJob:
         self.source = None
         self.records = {}
         self.visibility = None
+        self.revision_plan = None
+
+    def borrow(self, plan, compiled):
+        """Borrow rule data from a complete, immutable live revision only."""
+        self.plan = self.revision_plan = plan
+        self.document = plan['raw']
+        self.records = dict(brush=compiled.effects, functions=compiled.visibility_rules,
+                            batch=None if compiled.batches is None else
+                            [(line,list(ids)) for line,ids in compiled.batches])
 
     def bind(self, plan):
+        if self.revision_plan is not None:
+            if self.revision_plan is plan:
+                return
+            self.revision_plan = None
+            self.records.clear()
         started = perf_counter()
         document = plan['raw'] if plan is not None else None
         request = document['request'] if document is not None else {}

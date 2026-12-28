@@ -60,9 +60,21 @@ def curve(points):
     if points[0][0]!=0 or points[-1][0]!=1:raise ValueError('Curve must span [0,1]')
     return copy.deepcopy(points)
 
+def _apply_defaults(target,patch):
+    """Fill a fresh defaults() tree once. Retain no mutable caller values."""
+    if type(patch) is not dict:raise ValueError('Brush effect update must be an object')
+    for key,value in patch.items():
+        if key not in target:raise ValueError('Unknown brush effect field: '+str(key))
+        if type(target[key]) is dict and key not in ('seam_tokens','image'):
+            _apply_defaults(target[key],value)
+        else:
+            target[key]=value if type(value) in (str,int,float,bool) else copy.deepcopy(value)
+
+
 def checked(row):
     # Merging against defaults also rejects unknown fields at every level.
-    out=merge(defaults(),row)
+    out=defaults()
+    _apply_defaults(out,row)
     shape=out['shape'];stroke=out['stroke']
     enums=[(shape['type'],('SIMPLE','NORMAL','MULTIPLE')),
         (stroke['stroke_type'],('NORMAL','RAKE','RANDOM','CONTINUOUS','STAMP')),(stroke['line_type'],('FULL','DASHED')),(out['color']['mode'],('RGB','HSV'))]

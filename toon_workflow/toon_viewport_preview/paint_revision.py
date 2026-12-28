@@ -14,6 +14,8 @@ class CompiledPaint:
     effects: dict
     lines: tuple | None
     visibility_rules: dict | None
+    batches: tuple | None
+    neutral: dict
 
 
 class RevisionPaint:
@@ -38,11 +40,25 @@ class RevisionPaint:
         lines = None if batches is None else []
         for line, ids in batches or ():
             checkpoint()
-            lines.append((line, line_hierarchy.slice_plan(plan, ids, scale=self.scale)))
-        compiled = CompiledPaint(effects, None if lines is None else tuple(lines), rules)
+            sliced = line_hierarchy.slice_plan(plan, ids, scale=self.scale)
+            # Resolve author-only intersection bindings after filtering the
+            # group lifecycle and applying Line scale. No view or pose data.
+            # Later working copies inherit this immutable recipe.
+            from .intersection_strokes import _plan as intersection_plan
+            intersection_plan(sliced)
+            lines.append((line, sliced))
+        # Preserve the original, unsliced line batches for the phase
+        # worker. No visibility decisions or author poses are cached here.
+        original = None if batches is None else tuple((line,tuple(ids)) for line,ids in batches)
+        neutral = {name:(row,brush_effects.neutral(row)) for name,row in effects.items()}
+        compiled = CompiledPaint(effects, None if lines is None else tuple(lines), rules, original, neutral)
         checkpoint()
         self._compiled = compiled
         return compiled, False
+
+    def ready_for(self, plan, scale):
+        # Borrow only a fully published revision, never wait for preparation.
+        return self._compiled if self.represents(plan, scale) else None
 
     def prepare(self, geometry, settings, checkpoint, metrics):
         compiled, reused = self.inputs(checkpoint)

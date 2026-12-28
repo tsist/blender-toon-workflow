@@ -4,6 +4,7 @@
 from contextvars import ContextVar
 import ctypes as ct
 from os import environ
+import os
 from time import perf_counter
 from unittest.mock import patch
 
@@ -16,6 +17,134 @@ from ...object_job.source_stream.stream_hooks import _Rows,_Row
 from .columns import IntervalTable,mesh_edges,resolve_edges
 from .cut_columns import install as install_cut
 
+
+def _empty_stats():
+    return dict(world_degenerate_triangles=0,culled_triangles=0,triangle_count=0,grid_references=0,grid_bytes=0)
+
+
+class _EarlyIndex:
+    """One detached perspective index, scoped strictly to this classification.
+
+    The source stream and the index consume separate input descriptions.
+    Never schedule a child on the single-worker Object pool. Only its owner
+    may invoke the caller's checkpoint or publish the parent masks.
+    """
+    def __init__(self,analytic,factory):
+        self.analytic=analytic
+        self.factory=factory
+        self.pool=self.future=self.objects=None
+
+    def start(self,objects,cp,margin,merge):
+        if (merge or not 0<len(objects)<=128 or self.future is not None or
+                sum(len(o['arrays']['triangles']) for o in objects)<81920):
+            return
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+        self.stop=Event()
+        self.objects=objects
+        errors=np.geterr()
+
+        def check():
+            if self.stop.is_set():
+                from concurrent.futures import CancelledError
+                raise CancelledError()
+
+        def build():
+            started=perf_counter()
+            stats=_empty_stats()
+            with self.analytic.live_projection(),np.errstate(**errors):
+                index=self.factory(objects,cp,margin,merge,4,20_000_000,stats,check)
+            return index,stats,perf_counter()-started
+
+        try:
+            self.pool=ThreadPoolExecutor(max_workers=1,thread_name_prefix='toon-persp-index')
+            self.future=self.pool.submit(build)
+        except (RuntimeError,OSError):
+            self.close()
+
+    def take(self,objects,checkpoint):
+        if objects is not self.objects or self.future is None:return None
+        from concurrent.futures import wait
+        while not self.future.done():
+            if checkpoint is not None:checkpoint()
+            wait((self.future,),timeout=.003)
+        if checkpoint is not None:checkpoint()
+        return self.future.result()
+
+    def close(self):
+        if self.pool is not None:
+            self.stop.set()
+            self.pool.shutdown(wait=True,cancel_futures=True)
+        self.pool=self.future=self.objects=None
+
+
+
+def _rows_am(dll,rows,view,meshes,blocks,domains,ordering,adapter,perspective,cancel=None,_checkpoint=None):
+    if cancel and _checkpoint is None:return None
+    try:
+        return _rows_direct_am(dll,rows,view,meshes,blocks,domains,ordering,adapter,perspective,cancel,_checkpoint)
+    except MemoryError:
+        return None
+
+def _rows_direct_am(dll,rows,view,meshes,blocks,domains,ordering,adapter,perspective,cancel,_checkpoint):
+    if (not 1<=len(meshes)<=128 or not 1<=len(blocks)<=256 or not 1<=len(rows)<=262144
+            or type(rows) is not np.ndarray or rows.ndim!=1 or not rows.flags.c_contiguous
+            or rows.dtype.itemsize!=144 or rows.ctypes.data!=view.rows or len(rows)!=view.count):
+        return None
+    for j,k in enumerate(('block','source','visible_first','visible_last','hidden_first','hidden_last')):
+        if rows.dtype.fields.get(k)!=(np.dtype('int64'),j*8):return None
+    # ABI is Windows x64, 8-byte slots for both counts and addresses.
+    if ct.sizeof(ct.c_void_p)!=8:return None
+    fn=getattr(dll,'toon_rows_am',None)
+    if fn is None:return None
+    fn.argtypes=[ct.c_void_p,ct.c_void_p]
+    fn.restype=ct.c_int
+    def column(x,dtype,tail):
+        return (type(x) is np.ndarray and x.dtype==dtype and x.flags.c_contiguous and x.flags.aligned and
+                x.ndim==len(tail)+1 and x.shape[1:]==tail and len(x)<=2000000)
+    def integer(k):return type(k) in (int,np.int32,np.int64)
+    m=(ct.c_int64*(4*len(meshes)))()
+    b=(ct.c_int64*(4*len(blocks)))()
+    owners=[rows,view]
+    for j,mesh in enumerate(meshes):
+        data=mesh['edges']
+        first=mesh['original_edge_count']
+        if not column(data,np.int32,(2,)) or not integer(first) or not 0<=first<=len(data):return None
+        owners.append(data)
+        m[4*j:4*j+4]=[data.ctypes.data,len(data),int(first),len(mesh['vertices'])]
+    for j,block in enumerate(blocks):
+        num=domains[block.object_id]
+        pairs,idx=block.pairs,block.original
+        if (not integer(num) or not 0<=num<len(meshes) or not column(pairs,np.int64,(2,))
+                or not column(idx,np.int64,()) or len(pairs)!=len(idx)):return None
+        owners.extend((pairs,idx))
+        b[4*j:4*j+4]=[pairs.ctypes.data,idx.ctypes.data,int(num),len(idx)]
+    args=[ct.addressof(m),ct.addressof(b),rows.ctypes.data,len(m)//4,len(b)//4,len(rows)]
+    total=0
+    for ch,(s,k,n) in enumerate(((view.visible,view.vcategory,view.visible_count),
+                                  (view.hidden,view.hcategory,view.hidden_count))):
+        if not 0<=n<=262144:return None
+        extra=[]
+        pieces,by_id=ordering[ch]
+        if not hasattr(pieces,'__len__') or len(pieces)>4096:return None
+        for row,kind,lo,hi in pieces:
+            if _checkpoint is not None and not len(extra)%128:_checkpoint()
+            lo,hi=float(lo),float(hi)
+            if perspective:lo,hi=adapter._perspective_source_span(lo,hi,*row.original_window())
+            extra.append((by_id[id(row)],ch*2+int(kind=='object'),lo,hi))
+        residual=np.asarray(sorted(extra,key=lambda x:x[0]),dtype=[('row','i8'),('kind','i8'),('lo','f8'),('hi','f8')])
+        owners.append(residual)
+        args.extend((ct.cast(s,ct.c_void_p).value or 0,ct.cast(k,ct.c_void_p).value or 0,residual.ctypes.data,n,len(extra)))
+        total+=n+len(extra)
+    if not 0<total<=262144:return None
+    keys=np.empty((total,2),np.int64)
+    kinds=np.empty(total,np.int64)
+    spans=np.empty((total,2),np.float64)
+    args.extend((keys.ctypes.data,kinds.ctypes.data,spans.ctypes.data,total))
+    layout=(ct.c_int64*20)(*args)
+    if _checkpoint is not None:_checkpoint()
+    if not fn(ct.addressof(layout),cancel):return None
+    return keys,kinds,spans
 
 def _positions(first,last):
     lengths=last-first
@@ -61,6 +190,14 @@ def install(pencil,dll,stack,metrics,*,cancel_token=None,workers=4,byte_limit=48
     if orthographic:
         from ...object_job.ortho_output.projection import accepts as accepts_ortho
     adapter=pencil('object_adapter')
+    def classify_an(nt,nf,ne,columns):
+        fn=getattr(dll,'toon_route_an',None)
+        if fn is None or ct.sizeof(ct.c_void_p)!=8:return False
+        fn.argtypes=[ct.c_void_p,ct.c_void_p]
+        fn.restype=ct.c_int
+        data=(ct.c_int64*17)(nt,nf,ne,*(x.ctypes.data for x in columns))
+        return fn(ct.addressof(data),native_cancel_address(cancel_token))==1
+    stack.enter_context(patch.object(pencil('edge_sources'),'_route_an',classify_an))
     analytic=pencil('_object_core.analytic_visibility')
     native=pencil('_object_core.native_intervals')
     math_batches=pencil('_object_core.analytic_batches')
@@ -125,9 +262,14 @@ def install(pencil,dll,stack,metrics,*,cancel_token=None,workers=4,byte_limit=48
         cached=restage.get()
         return cached if cached is not None else original_prepare(*args,**kwargs)
 
+    logical = getattr(os,'process_cpu_count',os.cpu_count)() or 1
+    # The resident frame API accepts up to six coverage workers. Leave
+    # capacity for Blender and the concurrent chain job on smaller hosts.
+    live_workers = 6 if logical>=16 and workers==4 else workers
+
     def submit(objects,index,records,cp,margin):
         submission=build_submission(objects,index,records,cp,margin,max_pairs=10_000_000,max_pieces=100_000,
-            byte_limit=byte_limit,workers=workers)
+            byte_limit=byte_limit,workers=live_workers if analytic._live_projection.get() else workers)
         if submission is None:
             return None,None
         out=_View()
@@ -140,7 +282,7 @@ def install(pencil,dll,stack,metrics,*,cancel_token=None,workers=4,byte_limit=48
             raise pencil('phase_jobs').PhaseCancelled('Object interval output cancelled')
         return handle,out
 
-    def project(prepared,meshes,checkpoint):
+    def project(prepared,meshes,checkpoint,early=None):
         (objects,camera,domains,merge,index_objects,records,sreport,parents,opened,
          sclip,domain_keys,parameters,minimum)=prepared
         if type(records) is not _Rows or not records.blocks or not records.certified(checkpoint):
@@ -150,7 +292,7 @@ def install(pencil,dll,stack,metrics,*,cancel_token=None,workers=4,byte_limit=48
             return None
         cp=analytic._camera_parameters(camera)
         margin=float(camera.get('margin_px',0.))
-        index_stats=dict(world_degenerate_triangles=0,culled_triangles=0,triangle_count=0,grid_references=0,grid_bytes=0)
+        index_stats=_empty_stats()
         frame=handle=None
         try:
             if ortho_job is not None and not perspective and index_objects is None:
@@ -158,9 +300,18 @@ def install(pencil,dll,stack,metrics,*,cancel_token=None,workers=4,byte_limit=48
                                        merge=merge,cancel=native_cancel_address(cancel_token),sources_certified=True)
             if frame is None:
                 started=perf_counter()
-                index=OriginalIndex(index_objects if index_objects is not None else objects,cp,margin,merge,4,20_000_000,
-                                    index_stats,checkpoint)
-                index_seconds=perf_counter()-started
+                ready=early.take(index_objects,checkpoint) if early is not None else None
+                if ready is None:
+                    index=OriginalIndex(index_objects if index_objects is not None else objects,cp,margin,merge,4,20_000_000,
+                                        index_stats,checkpoint)
+                    index_seconds=perf_counter()-started
+                else:
+                    index,index_stats,index_seconds=ready
+                    early.close()
+                    metrics['live_index_count']=metrics.get('live_index_count',0)+1
+                    metrics['live_index_seconds']=metrics.get('live_index_seconds',0.)+index_seconds
+                    metrics['live_index_wait_seconds']=metrics.get('live_index_wait_seconds',0.)+perf_counter()-started
+                    ready=None
                 handle,view=submit(objects,index,records,cp,margin)
                 if not handle:
                     return None
@@ -207,13 +358,19 @@ def install(pencil,dll,stack,metrics,*,cancel_token=None,workers=4,byte_limit=48
             counts=rows['counts'][native_rows].sum(axis=0)
             budget=int(counts.sum())+hreport['returned_piece_budget_used']
             analytic._require(budget<=100_000,'Hidden category output/witness budget exceeded; no partial result accepted')
-            identity_mesh=mesh_edges(meshes)
-            keys,flipped=resolve_edges(rows,records.blocks,identity_mesh,domains)
             ordering=((visible,identity),(invisible,identity))
-            one=_channel_columns(rows,view,keys,flipped,0,ordering,adapter,perspective=perspective)
-            two=_channel_columns(rows,view,keys,flipped,1,ordering,adapter,perspective=perspective)
-            intervals=IntervalTable(len(meshes),*(np.concatenate((a,b)) for a,b in zip(one,two,strict=True)),
-                                    adapter.union_intervals,packer=packer)
+            fast_am=_rows_am(dll,rows,view,meshes,records.blocks,domains,ordering,adapter,perspective,
+                             native_cancel_address(cancel_token),checkpoint)
+            if checkpoint is not None:checkpoint()
+            if fast_am is None:
+                identity_mesh=mesh_edges(meshes)
+                keys,flipped=resolve_edges(rows,records.blocks,identity_mesh,domains)
+                ordering=((visible,identity),(invisible,identity))
+                one=_channel_columns(rows,view,keys,flipped,0,ordering,adapter,perspective=perspective)
+                two=_channel_columns(rows,view,keys,flipped,1,ordering,adapter,perspective=perspective)
+                old_am=tuple(np.concatenate((a,b)) for a,b in zip(one,two,strict=True))
+                fast_am=old_am
+            intervals=IntervalTable(len(meshes),*fast_am,adapter.union_intervals,packer=packer)
             totals=dict(edge_count=len(records),pairs=int(view.raw_pairs),support_pairs_excluded=int(view.raw_pairs-view.admitted_pairs),
                 offscreen_rejected=int(view.offscreen),query_cache_hits=int(view.hits),query_cache_misses=int(view.misses),
                 query_cache_peak_array_bytes=int(view.cache_peak_bytes),query_cache_peak_entries=int(view.cache_peak_entries),
@@ -234,7 +391,7 @@ def install(pencil,dll,stack,metrics,*,cancel_token=None,workers=4,byte_limit=48
             metrics['interval_output_calls']+=1
             metrics['interval_output_resolved']+=int(native_rows.sum())
             metrics['interval_output_residual']+=len(exact)
-            metrics['interval_output_ranges']+=len(one[2])+len(two[2])
+            metrics['interval_output_ranges']+=len(fast_am[2])
             metrics['interval_output_pack_seconds']+=perf_counter()-start
             scope=('autonomous PERSP reciprocal-w opaque double-sided; merge=False' if perspective else
                    'autonomous ORTHO opaque double-sided object_id_only; merge=False')
@@ -272,10 +429,18 @@ def install(pencil,dll,stack,metrics,*,cancel_token=None,workers=4,byte_limit=48
         if (not supported_projection or merge_domains is not None or merge_outline is not False or parent_owner is not None
                 or math_batches.get_pair_clipper() is not None or native.library_for_batches() is not dll):
             return original_classify(*args,checkpoint=checkpoint,parent_owner=parent_owner,parents_ready=parents_ready)
-        prepared=original_prepare(*args,checkpoint=checkpoint,parent_owner=parent_owner)
-        if parents_ready is not None:
-            parents_ready(dict(parents=prepared[7],opened=prepared[8]))
-        result=project(prepared,meshes,checkpoint)
+        early=None
+        if (perspective and logical>=16 and analytic._live_projection.get() and
+                environ.get('TOON_VIEWPORT_EARLY_INDEX')!='0'):
+            early=_EarlyIndex(analytic,OriginalIndex)
+        try:
+            prepared=original_prepare(*args,checkpoint=checkpoint,parent_owner=parent_owner,
+                                      index_ready=early.start if early is not None else None)
+            if parents_ready is not None:
+                parents_ready(dict(parents=prepared[7],opened=prepared[8]))
+            result=project(prepared,meshes,checkpoint,early)
+        finally:
+            if early is not None:early.close()
         if result is not None:
             return result
         metrics['interval_output_fallback']+=1

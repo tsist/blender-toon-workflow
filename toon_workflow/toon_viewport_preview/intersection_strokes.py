@@ -23,7 +23,7 @@ def _plan(plan):
         raise ValueError('Unknown intersection support policy')
     controls={g['id']:g for g in plan['groups']}
     from . import ix_sources
-    source_records=ix_sources.records(plan['raw'])
+    source_records=ix_sources.records(plan['raw'],for_drawing=True)
     aliases={x['group']:x['brush_id'] for x in plan['raw']['request'].get('intersection_aliases',[])}
     groups=[];ids=set();wire_filtered=False
     archived=plan['raw']['request'].get('group_lifecycle',{}).get('archived',{})
@@ -123,7 +123,16 @@ def intersection_parameters(edges,lengths,*,with_arc=False,arc_lengths=None,chec
 def _chain_diagnostics(edges, checkpoint):
     from .strokes import _degree_two_chain_count
 
-    unique = np.unique(np.sort(edges, axis=1), axis=0)
+    # Counts are independent of edge order. Sort 64-bit undirected keys
+    # instead of a structured array; retain the general path for wide IDs.
+    if (edges.ndim==2 and edges.shape[1]==2 and edges.dtype.kind in 'iu'
+            and (not edges.size or (edges.min()>=0 and edges.max()<2**32))):
+        lo = np.minimum(edges[:,0],edges[:,1]).astype(np.uint64)
+        hi = np.maximum(edges[:,0],edges[:,1]).astype(np.uint64)
+        keys = np.unique((hi<<np.uint64(32)) | lo)
+        unique = keys.view(np.uint32).reshape(-1,2)
+    else:
+        unique = np.unique(np.sort(edges, axis=1), axis=0)
     return _degree_two_chain_count(unique, checkpoint), len(edges) - len(unique)
 
 
@@ -233,7 +242,7 @@ def add_layers_steps(geometry,plan,view,projection,perspective,width,height,scal
                 cp, chains, duplicate_instances = intersection_parameters(edges, lengths, checkpoint=checkpoint)
             else:
                 cp, chains, duplicate_instances, dash_arc = intersection_parameters(
-                    edges, lengths, with_arc=True, arc_lengths=_dash_metric_lengths(clip, width, height), checkpoint=checkpoint)
+                    edges, lengths, with_arc=True, arc_lengths=_dash_metric_lengths(clip, width, height, projection), checkpoint=checkpoint)
         bound=g['control'];units=plan['units']
         reference=plan['raw']['inputs']
         current_units=size_scale(bound['size_mode'],round(width/scale),round(height/scale),units,bound['initial_scale_ex'])
@@ -339,7 +348,7 @@ def _channel_layers_steps(geometry,plan,group,ids,segments,selected,weights,data
                 cp, chains, duplicates = intersection_parameters(edges, lengths, checkpoint=checkpoint)
             else:
                 cp, chains, duplicates, arc = intersection_parameters(
-                    edges, lengths, with_arc=True, arc_lengths=_dash_metric_lengths(clip, width, height), checkpoint=checkpoint)
+                    edges, lengths, with_arc=True, arc_lengths=_dash_metric_lengths(clip, width, height, projection), checkpoint=checkpoint)
         px=brush['width_px']*current_units/reference_units*scale*settings.width_multiplier
         alpha=settings.opacity*brush['blend_amount']
         if control is not None:px*=control.width_scale;alpha*=control.opacity
@@ -373,3 +382,268 @@ def _channel_layers_steps(geometry,plan,group,ids,segments,selected,weights,data
         if policy_on:row['phase_policy']='caller-declared intersection topology; independent actual/channel split/orientation/min/gap'
         rows.append(row)
     return rows
+
+
+def motion_plan(plan):
+    """Keep independent Line owners, with priority local to each Line.
+
+    The full renderer already consumes sliced plans. Never let a hair
+    brush with a zero width map silence the skin Line at the same contact.
+    Use the same route order on the device and in replay snapshots.
+    """
+    from .line_hierarchy import batches
+    spec=_plan(plan)
+    if not spec:return None
+    lines=batches(plan)
+    if lines is None:return spec
+    groups=[]
+    layer=0
+    for line,ids in lines:
+        if line.get('elements_only'):continue
+        selected=[dict(g,_motion_layer=layer) for g in spec['groups'] if g['id'] in ids]
+        if selected:
+            groups.extend(selected)
+            layer+=1
+    return dict(spec,groups=groups)
+
+
+def _motion_owners(spec,support,checkpoint):
+    """Yield one bounded owner array at a time; no Line x segment grid."""
+    from itertools import groupby
+    ch='VISIBLE' if spec.get('channel_ownership') else None
+    for _,entries in groupby(spec['groups'],lambda g:g.get('_motion_layer',0)):
+        batch=list(entries)
+        owner,_=support.owners(dict(spec,groups=batch),(ch,),checkpoint,strict_channel=True)[ch]
+        for gi,group in enumerate(batch):
+            yield group,owner==gi
+
+
+def _motion_planes(picked):
+    normals=np.cross(picked[:,:,1]-picked[:,:,0],picked[:,:,2]-picked[:,:,0])
+    mag=np.linalg.norm(normals,axis=2)[:,:,None]
+    normals=np.divide(normals,mag,out=np.zeros_like(normals),where=mag>0.)
+    extra=np.zeros((len(picked),5,4),np.float32)
+    extra[:,:2,:3]=normals
+    extra[:,2:4,:3]=picked.mean(axis=2)
+    return extra
+
+
+class _MotionSides:
+    """Overflow only. Keep the first drawable recipe for each facing."""
+    def __init__(self,n):
+        self.paint=np.zeros((n,2,4),np.float32)
+        self.rgb=np.zeros((n,2,3),np.float32)
+        self.scale=np.full((n,2),-1,np.int8)
+        self.rules={}
+        self.order=[]
+
+    def add(self,ids,eligible,alive,w,a,rgb,bound,order):
+        scale=self.scale[ids]
+        new=(scale<0).all(axis=1)
+        if new.any():
+            self.order.append(ids[new] if order is None else ids[order[new[order]]])
+        rule=(bound['size_mode'],bound['initial_scale_ex'])
+        code=self.rules.setdefault(rule,len(self.rules))
+        for side in (0,1):
+            # When just one support matches, its brush has no facing test.
+            source=np.where(eligible[:,side],side,1-side)
+            take=np.flatnonzero((scale[:,side]<0)&alive[np.arange(len(ids)),source])
+            rows=ids[take]
+            self.scale[rows,side]=code
+            self.paint[rows,side,:2]=w[take,source[take]]
+            self.paint[rows,side,2:]=a[take,source[take]]
+            self.rgb[rows,side]=rgb[take]
+
+    def finish(self,data,ordinal,least,spans):
+        if not self.order:return None
+        ids=np.concatenate(self.order)
+        n=len(ids)
+        paint,rgb,scale=self.paint[ids],self.rgb[ids],self.scale[ids]
+        # Keep missing paint transparent and use its counterpart's tint
+        # and scale so no bogus second color or scale rule is emitted.
+        row,side=np.nonzero(scale<0)
+        rgb[row,side]=rgb[row,1-side]
+        scale[row,side]=scale[row,1-side]
+        color=np.any(rgb[:,0]!=rgb[:,1],axis=1)
+        branch=color|(scale[:,0]!=scale[:,1])|np.any(paint[:,0]!=paint[:,1],axis=1)
+        count=int(branch.sum())
+        table=np.zeros((n*4+count*5,4),np.float32)
+        packed=table[:n*4].reshape(n,4,4)
+        packed[:,:2,:3]=data['world'][ids]
+        packed[:,:2,3]=ordinal[data['references'][ids,:,0]]
+        packed[:,2]=paint[:,0]
+        packed[:,3,:3]=rgb[:,0]
+        if count:
+            packed[branch,3,3]=np.arange(count)+1
+            extra=_motion_planes(data['triangles'][data['pair'][ids[branch]]])
+            extra[:,4]=paint[branch,1]
+            extra[color[branch],:3,3]=rgb[color,1]
+            extra[:,3,3]=color[branch]
+            table[n*4:]=extra.reshape(-1,4)
+        if not np.isfinite(table).all():return None
+        if spans is not None:
+            if len(self.rules)==1:
+                spans.append((n,*next(iter(self.rules))))
+            else:
+                # Sparse width addresses preserve draw order even if the
+                # left and right rules alternate on every successive row.
+                for rule,code in self.rules.items():
+                    left=np.flatnonzero(scale[:,0]==code)
+                    right=np.flatnonzero(scale[branch,1]==code)
+                    if len(left) or len(right):
+                        rows=np.concatenate((left*4+2,n*4+right*5+4)).astype(np.int32)
+                        spans.append((len(left),*rule,rows))
+        return table,least,n
+
+
+def motion_table(geometry, plan, settings, amounts, patterns, members, dimensions, spans=None, *, _single=False):
+    """Detach both ownership choices once, before any view-dependent culling.
+
+    No previous camera, visible-run clipping or old raster pixels are used.
+    For a fixed topology and pose the owner *group* is independent of view.
+    Its support triangle, map weights and visibility can change on every orbit.
+    """
+    from .ix_sources import channel_rows
+    data=geometry.intersection_sources
+    if not 0<len(data['world'])<=65536:
+        return None
+    spec=motion_plan(plan)
+    if not spec or not spec['groups'] or len(spec['groups'])>32:
+        return None
+    # An instance cannot be addressed by object name alone. Leave it to
+    # the precise pass if it has no unique direct-view surface identity.
+    numbers={name:j for j,(_,_,name) in enumerate(members,1)}
+    meshes=geometry.meshes
+    names=[m.name for m in meshes]
+    if len(set(names))!=len(names) or any(name not in numbers for name in names):
+        return None
+    ordinal=np.asarray([0 if getattr(m,'holdout',False) else numbers[m.name] for m in meshes],np.int32)
+    noop=lambda:None
+    from .intersection_ownership import motion_supports
+    support=motion_supports(data,meshes,noop)
+    reference=plan['raw']['inputs']
+    controls={g.name:g for g in settings.groups}
+    output=[]
+    span_rows=[]
+    fallback=_MotionSides(len(data['world'])) if _single else None
+    choices=[]
+    extra_count=0
+    from .motion_marks import InkPalette
+    palette=InkPalette(plan,getattr(settings,'id_data',None),4)
+    total=0
+    for g,owned in _motion_owners(spec,support,noop):
+        control=controls.get(g['id'])
+        if control is not None and not control.enabled:
+            continue
+        _,enabled,actual,brush=next(row for row in channel_rows(g) if row[0]=='VISIBLE')
+        if not enabled or not brush:
+            continue
+        # A dash must keep its authored phase. Never fill its intentional
+        # gaps with a solid substitute on the way to the precise pass.
+        pattern=(patterns or {}).get(actual)
+        if pattern and pattern['mode']=='DASHED' and pattern['gap_length_px']>0:
+            continue
+        ids=np.flatnonzero(owned if fallback is None else owned&(fallback.scale<0).any(axis=1))
+        if not len(ids):
+            continue
+        matches=support.matches(g,noop)[ids]
+        refs=data['references'][ids,:,:2]
+        objects=ordinal[refs[:,:,0]]
+        world=data['world'][ids]
+        tri=data['triangles'][data['pair'][ids]]
+        bound=g['control']
+        def unit(w,h):
+            return size_scale(bound['size_mode'],w,h,plan['units'],bound['initial_scale_ex'])
+        px=brush['width_px']*unit(*dimensions)/unit(reference['width'],reference['height'])
+        alpha=settings.opacity*brush['blend_amount']
+        if control is not None:
+            px*=control.width_scale
+            alpha*=control.opacity
+        if px<=0. or alpha<=0.:
+            continue
+        amount=map_amount.factor(amounts,actual)
+        width=np.full((len(ids),2,2),px,np.float64)
+        opacity=np.full_like(width,alpha)
+        if (amount and brush['width_map']) or brush['alpha_map']:
+            side_i,side_j=np.nonzero(matches)
+            chosen=refs[side_i,side_j]
+            weights,_=_weights(world[side_i],tri[side_i,side_j])
+            for mi in np.unique(chosen[:,0]):
+                pick=np.flatnonzero(chosen[:,0]==mi)
+                mesh=meshes[mi]
+                local=chosen[pick,1]
+                for name,values in (('width_map',width),('alpha_map',opacity)):
+                    if not brush[name] or (name=='width_map' and not amount):
+                        continue
+                    factor=map_triangle_points(brush[name],mesh.layers,mesh.triangles[local],
+                                               mesh.triangle_loops[local],weights[pick])
+                    values[side_i[pick],side_j[pick]]*=map_amount.mix(factor,amount) if name=='width_map' else factor
+        width[~matches]=0.
+        opacity[~matches]=0.
+        # A visible segment needs width and opacity on the same support.
+        # Its two endpoints may legitimately taper in opposite directions.
+        alive=(width>0.).any(axis=2)&(opacity>0.).any(axis=2)
+        keep=(objects>0).all(axis=1)&alive.any(axis=1)
+        if not keep.any():
+            continue
+        # Four texels describe an independent stroke. Only distinct
+        # two-sided paint needs a second recipe and the two supporting
+        # face planes. Keep all world coordinates and weights in float32.
+        w=width[keep].astype(np.float32)
+        a=opacity[keep].astype(np.float32)
+        eligible=matches[keep]
+        count=len(w)
+        total+=count
+        if fallback is None and total>65536:
+            # Only additional Line layers can overflow this budget. Rebuild
+            # once, in Line order, with one paint per drawable source. Never
+            # cache a truncated prefix or spans from the abandoned attempt.
+            return motion_table(geometry,plan,settings,amounts,patterns,members,
+                                dimensions,spans,_single=True)
+        if fallback is None:
+            packed=np.zeros((count,4,4),np.float32)
+            rgb=packed[:,3,:3]
+        else:
+            rgb=np.empty((count,3),np.float32)
+        rgb[:]=brush['color'][:3]
+        order=None
+        if palette:
+            sides=refs[keep].reshape(-1,2)
+            codes=np.zeros(len(sides),np.int32)
+            for mi in np.unique(sides[:,0]):
+                hit=sides[:,0]==mi
+                codes[hit]=palette.face_codes(meshes[mi],sides[hit,1])
+            palette.apply(rgb,codes[::2],codes[1::2],g['id'])
+            if count>1 and (np.any(codes[::2]!=codes[0]) or np.any(codes[1::2]!=codes[1])):
+                order=np.lexsort((codes[1::2],codes[::2]))
+        if fallback is not None:
+            fallback.add(ids[keep],eligible,alive[keep],w,a,rgb,bound,order)
+            continue
+        branch=eligible.all(axis=1)&(np.any(w[:,0]!=w[:,1],axis=1)|np.any(a[:,0]!=a[:,1],axis=1))
+        first=(~eligible[:,0]).astype(np.intp)
+        idx=np.arange(count)
+        packed[:,:2,:3]=world[keep]
+        packed[:,:2,3]=objects[keep]
+        packed[:,2,:2]=w[idx,first]
+        packed[:,2,2:]=a[idx,first]
+        if branch.any():
+            picked=tri[np.flatnonzero(keep)[branch]]
+            extra=_motion_planes(picked)
+            extra[:,4,:2]=w[branch,1]
+            extra[:,4,2:]=a[branch,1]
+            packed[branch,3,3]=np.arange(len(picked))+extra_count+1
+            extra_count+=len(picked)
+            choices.append(extra.reshape(-1,4))
+        if spans is not None:span_rows.append((count,bound['size_mode'],bound['initial_scale_ex']))
+        if order is not None:
+            # Match device draw order. Branch references remain absolute.
+            packed=packed[order]
+        output.append(packed.reshape(-1,4))
+    if fallback is not None:
+        return fallback.finish(data,ordinal,spec['policy']=='priority_least_absolute_facing.v1',spans)
+    if output:
+        count=sum(len(part) for part in output)//4
+        table=np.concatenate([*output,*choices])
+        if np.isfinite(table).all():
+            if spans is not None:spans.extend(span_rows)
+            return table,spec['policy']=='priority_least_absolute_facing.v1',count

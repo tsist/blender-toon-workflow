@@ -143,7 +143,15 @@ def install(pencil, stack, metrics, *, phase_frame=False):
         if previous is not None and previous[0] is mesh and previous[1] == signature:
             metrics['phase_io_route_columns_hit'] += 1
             return previous[2]
-        if len(mesh['normals']):
+        source = pose.get('input', ()) if pose is not None else ()
+        slot = mesh.get('input_position',-1)
+        saved = source[slot].get('_live_facing') if 0<=slot<len(source) else None
+        if (saved is not None and saved[0]==signature and saved[1] is mesh['normals']
+                and saved[2] is mesh['centers'] and not saved[3].flags.writeable
+                and saved[3].shape==(len(mesh['normals']),) and saved[3].dtype==np.bool_):
+            facing=saved[3]
+            metrics['live_facing_reuses']=metrics.get('live_facing_reuses',0)+1
+        elif len(mesh['normals']):
             inverse = np.linalg.inv(view)
             facing = (np.einsum('ij,ij->i', mesh['normals'], inverse[:3, 3] - mesh['centers']) >= 0.0
                       if frame['perspective'] else mesh['normals'] @ inverse[:3, 2] >= 0.0)

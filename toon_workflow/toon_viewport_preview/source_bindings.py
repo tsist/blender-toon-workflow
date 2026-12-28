@@ -55,6 +55,55 @@ def _pointer(*parts):
     return '/' + '/'.join(str(p).replace('~', '~0').replace('/', '~1') for p in parts)
 
 
+
+def _validated_copy(root):
+    # Restrict this linear walk to plain trees. Reject unusual keys, shared
+    # lists and cycles before traversing any custom iterator or copy protocol.
+    seen=set()
+    remaining=MAX_NODES
+    text=MAX_TEXT_CHARS
+    finite=math.isfinite
+    def walk(value,depth):
+        nonlocal remaining,text
+        if depth>MAX_DEPTH or remaining<1:raise ValueError
+        remaining-=1
+        kind=type(value)
+        if kind is float:
+            if not finite(value):raise ValueError
+        elif kind is str:
+            text-=len(value)
+            if text<0:raise ValueError
+        elif kind is int:
+            if value.bit_length()>256:raise ValueError
+        elif kind is list or kind is dict:
+            n=len(value)
+            if n>MAX_CONTAINER or n>remaining or (n and depth>=MAX_DEPTH) or id(value) in seen:
+                raise ValueError
+            seen.add(id(value))
+            if kind is list:
+                dest=value.copy()
+                for i,v in enumerate(value):
+                    if type(v) is float:
+                        if not finite(v) or remaining<1:raise ValueError
+                        remaining-=1
+                    else:dest[i]=walk(v,depth+1)
+                return dest
+            dest={}
+            for k,v in value.items():
+                if type(k) is not str:raise ValueError
+                text-=len(k)
+                if text<0:raise ValueError
+                dest[k]=walk(v,depth+1)
+            return dest
+        elif value is not None and kind is not bool:raise ValueError
+        return value
+    try:
+        return walk(root,0)
+    finally:
+        # Avoid retaining a traceback-sized recursive closure for GC.
+        del walk
+
+
 def _preflight(value):
     """Bound traversal before copying, serializing, or examining nested input."""
     stack = [(iter((value,)), 0, None)]
@@ -75,6 +124,14 @@ def _preflight(value):
         if kind in (dict, list):
             _need(len(item) <= MAX_CONTAINER, 'input container budget exceeded')
             _need(id(item) not in active, 'cyclic input is not JSON')
+            # Finite, plain binary64 leaves cannot contain cycles or text.
+            # On any doubt walk the original iterator in its original order,
+            # including when a node/depth error competes with a bad number.
+            if (kind is list and len(item) >= 64 and depth < MAX_DEPTH
+                    and nodes + len(item) <= MAX_NODES
+                    and all(type(x) is float and math.isfinite(x) for x in item)):
+                nodes += len(item)
+                continue
             active.add(id(item))
             if kind is dict:
                 for key in item:
@@ -117,6 +174,14 @@ def _unique_id_rows(rows, path):
         _need(uid not in result, path + ': duplicate group ID')
         result[uid] = row
     return result
+
+
+def _validated_groups(document,intersections,clone):
+    # Only after successful _preflight and ix_sources.records for the same
+    # untouched private JSON. All remaining lifecycle checks still execute.
+    from . import group_lifecycle
+    return group_lifecycle.recover(document,lambda base:_recover_native(base,checked=True),
+                                   _intersections=intersections,_clone=clone)
 
 
 def recover(document):

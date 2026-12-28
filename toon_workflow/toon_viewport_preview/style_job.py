@@ -20,7 +20,7 @@ _MESH_FIELDS = (
     'triangle_normals', 'triangle_centers', 'triangle_supports', 'triangle_edge_count', 'extra_triangles',
     'triangle_polygons', 'triangle_loops', 'face_start', 'loop_vertex', 'loop_edge', 'face_material',
     'original_edge_count', 'corners0', 'corners1', 'counts', 'faces0', 'faces1', 'virtual_edges',
-    'smoothing', 'marks', 'material_boundary', 'normal_dot', 'face_material_names',
+    'smoothing', 'explicit_sharp', 'marks', 'material_boundary', 'normal_dot', 'face_material_names',
     'layers', 'uv_layers', 'selector_meta', '_phase_face_palette',
 )
 
@@ -91,6 +91,9 @@ def _mesh_snapshot(mesh):
     # Only the already evaluated record and its pure NumPy methods cross the
     # boundary. Mesh.__init__ and its RNA inputs stay on the owning thread.
     row = Mesh.__new__(Mesh)
+    # Only this detached, immutable geometry owns view-dependent results.
+    # No entries or camera keys are copied back to the original capture.
+    row._view_inputs = {}
     source = vars(mesh)
     row.__dict__.update({field: _captured_value(source[field]) for field in _MESH_FIELDS if field in source})
     return row

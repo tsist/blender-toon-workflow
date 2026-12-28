@@ -35,21 +35,22 @@ class _SupportTable:
         checkpoint()
         self.data = data
         self.meshes = meshes
-        self.camera = (view.tobytes(), perspective)
+        self.camera = None if view is None else (view.tobytes(), perspective)
         self.size = len(data['world'])
-        inverse = np.linalg.inv(view)
-        triangles = data['triangles'][data['pair']]
-        normals = np.cross(triangles[:, :, 1] - triangles[:, :, 0], triangles[:, :, 2] - triangles[:, :, 0])
-        norms = np.linalg.norm(normals, axis=2)
-        normals = np.divide(normals, norms[:, :, None], out=np.zeros_like(normals),
-                            where=norms[:, :, None] > 0)
-        toward = inverse[:3, 3] - triangles.mean(axis=2) if perspective else np.broadcast_to(
-            inverse[:3, 2], normals.shape)
-        if perspective:
-            toward /= np.linalg.norm(toward, axis=2)[:, :, None]
-        facing = np.einsum('nsi,nsi->ns', normals, toward)
-        self.front = (facing[:, 1] > 0) & ~(facing[:, 0] > 0)
-        self.least = abs(facing[:, 1]) < abs(facing[:, 0])
+        if view is not None:
+            inverse = np.linalg.inv(view)
+            triangles = data['triangles'][data['pair']]
+            normals = np.cross(triangles[:, :, 1] - triangles[:, :, 0], triangles[:, :, 2] - triangles[:, :, 0])
+            norms = np.linalg.norm(normals, axis=2)
+            normals = np.divide(normals, norms[:, :, None], out=np.zeros_like(normals),
+                                where=norms[:, :, None] > 0)
+            toward = inverse[:3, 3] - triangles.mean(axis=2) if perspective else np.broadcast_to(
+                inverse[:3, 2], normals.shape)
+            if perspective:
+                toward /= np.linalg.norm(toward, axis=2)[:, :, None]
+            facing = np.einsum('nsi,nsi->ns', normals, toward)
+            self.front = (facing[:, 1] > 0) & ~(facing[:, 0] > 0)
+            self.least = abs(facing[:, 1]) < abs(facing[:, 0])
         refs = data['references']
         self.cross_mesh = refs[:, 0, 0] != refs[:, 1, 0]
         line_refs = refs[:, :2, :2].reshape(-1, 2)
@@ -121,13 +122,18 @@ class _SupportTable:
             checkpoint()
             matches = self.matches(group, checkpoint)
             policy = compiled['policy']
-            if policy == 'priority_front_side.v1':
+            if self.camera is None:
+                # Interaction submits both supports. Side choice is a
+                # per-view GPU operation; membership remains view independent.
+                facing = None
+            elif policy == 'priority_front_side.v1':
                 facing = self.front
             elif policy == 'priority_least_absolute_facing.v1':
                 facing = self.least
             else:
                 raise ValueError('Unknown intersection support policy')
-            prefer_second = ~matches[:, 0] | (matches[:, 1] & facing)
+            if facing is not None:
+                prefer_second = ~matches[:, 0] | (matches[:, 1] & facing)
             admitted = matches.any(axis=1)
             for channel, (owner, side) in results.items():
                 if channel is None:
@@ -138,7 +144,8 @@ class _SupportTable:
                     allow_self = group.get('self_channels', {}).get(channel, compiled['self_intersection'])
                 keep = (owner < 0) & (eligible if allow_self else cross_eligible) & admitted
                 owner[keep] = index
-                side[keep & prefer_second] = 1
+                if facing is not None:
+                    side[keep & prefer_second] = 1
         checkpoint()
         return results
 
@@ -154,3 +161,8 @@ def support_context(cache, data, meshes, view, perspective, checkpoint):
         retained = _SupportTable(data, meshes, view, perspective, checkpoint)
         cache['intersection_support'] = retained
     return retained
+
+
+def motion_supports(data,meshes,checkpoint):
+    """Detached ownership without the unused CPU-facing side column."""
+    return _SupportTable(data,meshes,None,False,checkpoint)

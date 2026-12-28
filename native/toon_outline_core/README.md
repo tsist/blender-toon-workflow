@@ -1,7 +1,8 @@
 # Toon Outline Core
 
 This tree contains the C++17 source for the Windows x64 outline library used
-by Toon Workflow 1.0.1.
+by Toon Workflow 1.0.1. For Windows 1.5.2, follow the
+[Windows build instructions](../toon_outline_windows/README.md).
 
 Run the build from an x64 Native Tools Command Prompt for Visual Studio with
 Python 3, MSVC, the Windows SDK, and MSVC OpenMP support available.
@@ -27,8 +28,7 @@ On Linux with GNU C++17, OpenMP, GNU binutils, and Python 3:
 
 The destination must be new. This compiles the same translation units as the
 MSVC build. Fast math and floating-point contraction are disabled. The smoke
-test compares exported names against the shipped Windows library without
-executing it, checks an actual indexed boundary walk, and checks cancellation.
+test checks all 129 names from the frozen 1.5.1 Windows export list, checks an actual indexed boundary walk, and checks cancellation.
 It does not establish numerical or performance parity for all outline passes.
 
 This is a source-build target for the C API only. It does not install an

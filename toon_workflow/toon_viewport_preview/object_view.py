@@ -74,8 +74,11 @@ def prepare_input_steps(geometry,plan,view,mvp,width,height,perspective,*,pixel_
     margin = orthographic_margin(plan, pixel_scale, active_groups(plan))
     merged=bool(domains and any(r['group'] in active_ids and (r['visible'] or r['hidden']) for r in hierarchy.get('merge_groups',[])))
     parent_owner = owner_for(geometry)
+    # A live projection may resolve collapsed exact contacts to a single
+    # screen point. Never feed its cached result to a strict camera job.
+    from ._object_core.analytic_visibility import _live_projection
     stamp=(np.asarray(view,np.float64).tobytes(),np.asarray(mvp,np.float64).tobytes(),width,height,bool(perspective),
-        json.dumps(domains,sort_keys=True),merged,margin,parent_owner is not None,
+        json.dumps(domains,sort_keys=True),merged,margin,parent_owner is not None,_live_projection.get(),
         tuple((getattr(m,'merge_domain',None),tuple(getattr(m,'selector_meta',{}).get('collections',()))) for m in geometry.meshes))
     cached=getattr(geometry,'object_partition',None)
     if cached is not None and cached[0]==stamp:

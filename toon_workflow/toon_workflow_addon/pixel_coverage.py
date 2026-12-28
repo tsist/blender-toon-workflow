@@ -75,6 +75,17 @@ def _run_endpoints(order, edge_ids, lo, hi, epsilon):
     """Return each ordered piece's outer source interval endpoints."""
     edge = edge_ids[order]
     ordered_lo, ordered_hi, tolerance = lo[order], hi[order], epsilon[order]
+    same = edge[1:] == edge[:-1]
+    # Common brush spans are already forward disjoint pieces or have
+    # strictly increasing upper endpoints. Equal upper endpoints must
+    # retain the original first-owner tie resolution below.
+    if not np.any(same & (ordered_hi[1:]<=ordered_hi[:-1])):
+        split=(~same)|(ordered_lo[1:]>ordered_hi[:-1]+np.maximum(tolerance[1:],tolerance[:-1]))
+        cuts=np.flatnonzero(split)+1
+        rank=np.empty(len(order),np.intp)
+        rank[0]=0
+        np.cumsum(split,out=rank[1:])
+        return order[np.r_[0,cuts][rank]],order[np.r_[cuts-1,len(order)-1][rank]]
     starts = np.ones(len(order),bool)
     starts[1:] = edge[1:] != edge[:-1]
     edge_starts = np.flatnonzero(starts)
@@ -99,6 +110,80 @@ def _run_endpoints(order, edge_ids, lo, hi, epsilon):
     return order[run_starts[ranks]],order[prefix_end[run_stops[ranks]]]
 
 
+def _strip_intervals(mesh, layer, edge, clips, bounds):
+    """Linear path for already-styled, contiguous strips of one mesh.
+
+    A single captured edge often produces many dozens of neighboring brush
+    pieces. Compute its origin, scale and numerical tolerance once. Prove
+    incidence and exact endpoint order; send an entire exceptional edge
+    (including equal endpoints) through the general stable union instead.
+    """
+    n=len(edge)
+    if n<4096 or n>4_000_000 or np.geterr()!=_DEFAULT_NUMPY_ERRORS:
+        return False
+    world=layer['world']
+    if not (isinstance(world,np.ndarray) and world.dtype==np.float64 and
+            world.shape==(n,2,3) and edge.shape==(n,)):
+        return False
+    same=edge[1:]==edge[:-1]
+    starts=np.r_[0,np.flatnonzero(~same)+1]
+    distinct=edge[starts]
+    if len(starts)*4>n or len(np.unique(distinct))!=len(starts):
+        return False
+    parent=np.asarray(mesh.vertices[mesh.edges[distinct]],np.float64)
+    delta=parent[:,1]-parent[:,0]
+    length2=np.einsum('ij,ij->i',delta,delta)
+    if not np.all(length2>0.):return False
+    extent=np.maximum(np.abs(parent[:,0]),np.abs(parent[:,1]))
+    scale=np.maximum(np.maximum(extent[:,0],extent[:,1]),extent[:,2])
+    tolerance=64*np.finfo(np.float64).eps*(1.+scale/np.sqrt(length2))
+    if not np.isfinite(tolerance).all() or np.any(tolerance>=.5):return False
+    rank=np.empty(n,np.int32)
+    rank[0]=0
+    np.cumsum(~same,dtype=np.int32,out=rank[1:])
+    # Non-shared endpoints must be measured in their own material fragment.
+    joined=same.copy()
+    for j in range(3):
+        joined&=world[:-1,1,j]==world[1:,0,j]
+    seams=np.r_[0,np.flatnonzero(~joined)+1]
+    if len(seams)*3>n:return False
+    origins=parent[:,0]
+    # Use the very same dot-product and division as interval_layers.
+    hi=np.einsum('ij,ij->i',world[:,1]-origins[rank],delta[rank])/length2[rank]
+    lo=np.empty_like(hi)
+    lo[1:]=hi[:-1]
+    r=rank[seams]
+    lo[seams]=np.einsum('ij,ij->i',world[seams,0]-origins[r],delta[r])/length2[r]
+    epsilon=tolerance[rank]
+    if (not np.isfinite(hi).all() or not np.isfinite(lo).all() or np.any(lo>hi)
+            or np.any(lo < -epsilon) or np.any(hi>1.+epsilon)):
+        return False
+    p=np.asarray(layer['projected'][:,:,:2],np.float32)
+    tricky=same & ((lo[1:]<lo[:-1]) | (hi[1:]<=hi[:-1]))
+    split=(~same)|(lo[1:]>hi[:-1]+epsilon[1:])
+    first=np.r_[0,np.flatnonzero(split)+1]
+    last=np.r_[first[1:]-1,n-1]
+    run=np.empty((len(first),6),np.float32)
+    run[:,0]=np.abs(lo[first])>epsilon[first]
+    run[:,1]=np.abs(hi[last]-1.)>epsilon[last]
+    run[:,2:4]=p[first,0]
+    run[:,4:]=p[last,1]
+    packed=np.repeat(run,last-first+1,axis=0)
+    if tricky.any():
+        fallback=np.zeros(len(starts),bool)
+        fallback[rank[1:][tricky]]=True
+        rows=np.flatnonzero(fallback[rank])
+        order=rows[np.lexsort((lo[rows],edge[rows]))]
+        start,end=_run_endpoints(order,edge,lo,hi,epsilon)
+        packed[order,0]=np.abs(lo[start])>epsilon[start]
+        packed[order,1]=np.abs(hi[end]-1.)>epsilon[end]
+        packed[order,2:4]=p[start,0]
+        packed[order,4:]=p[end,1]
+    clips[:]=packed[:,:2]
+    bounds[:]=packed[:,2:]
+    return True
+
+
 def interval_layers(geometry, layers):
     """Mark artificial Object/Outline cut ends without modifying source rows.
 
@@ -120,14 +205,22 @@ def interval_layers(geometry, layers):
             if len(ids):
                 meshes=np.asarray(layer['source_mesh_indices'])
                 sources=np.asarray(layer['source_indices'])
-                for mi in np.unique(meshes[ids]):
+                indices=meshes[ids]
+                if np.all(indices==indices[0]):
+                    owners=(indices[0],)
+                else:
+                    owners=np.unique(indices)
+                for mi in owners:
                     if not 0<=mi<len(geometry.meshes):
                         raise ValueError('Pixel interval needs captured source-mesh identity')
                     mesh=geometry.meshes[int(mi)]
-                    selected=ids[meshes[ids]==mi]
+                    selected=ids if len(owners)==1 else ids[indices==mi]
                     edge_ids=sources[selected]
                     if np.any(edge_ids<0) or np.any(edge_ids>=len(mesh.edges)):
                         raise ValueError('Pixel interval source edge is outside captured mesh')
+                    if (len(selected)==count and getattr(geometry,'live_profiles',None)
+                            and _strip_intervals(mesh,layer,edge_ids,clips,bounds)):
+                        continue
                     parent=np.asarray(mesh.vertices[mesh.edges[edge_ids]],np.float64)
                     ends=np.asarray(layer['world'][selected],np.float64)
                     delta=parent[:,1]-parent[:,0]
@@ -136,18 +229,21 @@ def interval_layers(geometry, layers):
                         raise ValueError('Pixel visibility interval requires a nonzero captured source edge')
                     u=np.einsum('ijk,ik->ij',ends-parent[:,0,None,:],delta)/length2[:,None]
                     forward=u[:,0]<=u[:,1]
-                    lo=np.min(u,axis=1);hi=np.max(u,axis=1)
+                    lo=np.minimum(u[:,0],u[:,1]);hi=np.maximum(u[:,0],u[:,1])
                     p=np.asarray(layer['projected'][selected,:,:2],np.float32)
                     first=np.where(forward[:,None],p[:,0],p[:,1])
                     last=np.where(forward[:,None],p[:,1],p[:,0])
                     # Bound arithmetic roundoff in source-u. There is no
                     # world-distance, output-pixel or short-line threshold.
-                    scale=np.max(np.abs(parent),axis=(1,2))
+                    extent=np.maximum(np.abs(parent[:,0]),np.abs(parent[:,1]))
+                    scale=np.maximum(np.maximum(extent[:,0],extent[:,1]),extent[:,2])
                     epsilon=64*np.finfo(np.float64).eps*(1.+scale/np.sqrt(length2))
                     if (not np.isfinite(u).all() or not np.isfinite(epsilon).all()
                             or np.any(epsilon>=.5) or np.any(lo < -epsilon) or np.any(hi > 1.+epsilon)):
                         raise ValueError('Pixel interval source coordinates are nonfinite, out of range or numerically unresolved')
-                    order=np.lexsort((lo,edge_ids))
+                    ordered=(len(lo)>=128 and not np.any(edge_ids[1:]<edge_ids[:-1]) and
+                             not np.any((edge_ids[1:]==edge_ids[:-1])&(lo[1:]<lo[:-1])))
+                    order=np.arange(len(lo),dtype=np.intp) if ordered else np.lexsort((lo,edge_ids))
                     if len(order)>=128 and np.geterr()==_DEFAULT_NUMPY_ERRORS:
                         start,end=_run_endpoints(order,edge_ids,lo,hi,epsilon)
                         rows=selected[order]

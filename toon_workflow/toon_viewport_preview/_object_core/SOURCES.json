@@ -5,14 +5,14 @@
       "file": "geometry.py",
       "sha256": "6fc8e223f05fc152b0711cab6ec5f4546a5432fcab205bf1f30498ede6d4bdf5",
       "source": "Original project toon_image_backend/geometry.py",
-      "current_sha256": "2f0f1898aa7314867dc131c914942c7540daaaf8cb763a50cda0000d733ee0c9",
+      "current_sha256": "4936b25f4240d401e69c636adc12de2063754f580ee6734164b5625f623a3894",
       "modified": true,
       "modification": "Explicit signed orthographic viewport depth policy and private compact source records. Reuse one triangle-facing and captured edge rank computation for viewport parent masks and source classification while preserving public dictionary-producing fields. Optional detached parent threshold categories and rank arrays retain the existing support and source record contracts. Read duplicate original edge IDs from the ordered sequence connectivity proof on a cache hit."
     },
     {
       "file": "analytic_visibility.py",
       "sha256": "11de83ef82c82328dc448944ac45b27c756dc7c7f13827a00cd20c3a6b816eb7",
-      "current_sha256": "e8afac02a95bd9ae48792cdad3daeba41f08523c96ac0d16db72664dd2eb1cb1",
+      "current_sha256": "17ed8263382bf2a13b6054a1b008a2b9207b96f7d79009d3acd5686060714104",
       "modified": true,
       "source": "Original project toon_image_backend/analytic_visibility.py",
       "modification": "Certify event coverage by device batch, send only rejected rows to native merging, and compute outward triangle bounds in their destination buffer. Admit an optional compact index for validated affine perspective objects."
@@ -20,7 +20,7 @@
     {
       "file": "analytic_batches.py",
       "sha256": "33ced3b6241cafa101cb335163bf2d51b2fccea56f4853fbdb9a54d68fac8d20",
-      "current_sha256": "065fd98b53189d26b8930a7dbcffe8832e8f4430cf4dc7c04ba4149f144279a8",
+      "current_sha256": "ab1f8ba5f15a7819dbca64717d4c0896f39c92c9bf5f6bd758a657debf012537",
       "modified": true,
       "source": "Original project toon_image_backend/analytic_batches.py",
       "modification": "Scope filtered GPU pair clipping to the synchronous render owner; replay unresolved pairs exactly in original order."
@@ -47,7 +47,8 @@
       "source": "native_intervals.cpp, built with MSVC x64 ABI 1",
       "current_sha256": "57ed7ecb36b25766f053b58124964ab6b4505ba8eaa00adc07eb88cd6106c295",
       "modified": true,
-      "modification": "MSVC x64 /fp:strict build of the shipped native_intervals.cpp, including optional visible domain certification."
+      "modification": "MSVC x64 /fp:strict build of the shipped native_intervals.cpp, including optional visible domain certification.",
+      "bundled": false
     },
     {
       "file": "visibility.py",
@@ -110,8 +111,9 @@
       "file": "compact_projected.py",
       "source": "Original project bindings and exact fallback for the affine perspective index",
       "sha256": "da6a3ab52a264207b70a491576777d511486323751879ad4aa4586f84e6009ba",
-      "current_sha256": "da6a3ab52a264207b70a491576777d511486323751879ad4aa4586f84e6009ba",
-      "modified": false
+      "current_sha256": "9f4094d37212e7e43cf5f13ad0554fb7719de04d3943597e8599d9bb38b2c23a",
+      "modified": true,
+      "modification": "Track clipped fan support vertices by source ID and partition the work into exclusive ranges."
     },
     {
       "file": "compact_projected.cpp",
@@ -125,7 +127,8 @@
       "source": "compact_projected.cpp, built with MSVC x64 ABI 1 and /fp:strict",
       "sha256": "7850acf4bc4f429adaf430b9f464050c1e64bf256c4fabeee394aa5a7d306f15",
       "current_sha256": "d251649d32b04c1e8c58804a998d7aa7e0d32d71ec82e5125235ac68e703e674",
-      "modified": true
+      "modified": true,
+      "bundled": false
     },
     {
       "file": "source_support.py",
@@ -160,6 +163,18 @@
     {
       "file": "analytic_visibility.py",
       "change": "Reuse the original indexed projection; emit the same outward bounds and ordered grid CSR. Keep the established projection path for unsupported inputs."
+    },
+    {
+      "file": "analytic_visibility.py",
+      "change": "Scope live projection rounding to preview. Keep exact replay for the camera."
+    },
+    {
+      "file": "analytic_batches.py",
+      "change": "Handle live projected intervals separately from strict camera output."
+    },
+    {
+      "file": "compact_projected.py",
+      "change": "Update compact projection for the live viewport."
     }
   ],
   "verification_20261105": {

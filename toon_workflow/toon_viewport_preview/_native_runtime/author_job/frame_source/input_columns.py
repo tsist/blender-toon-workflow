@@ -98,10 +98,13 @@ class FrameSources:
             self.metrics['phase_source_projection_reused_rows'] += len(ids)
             return cached
         started = perf_counter()
-        pairs = np.asarray(mesh['edges'][ids], dtype=np.int64)
-        world = np.asarray(mesh['vertices'][pairs], dtype=np.float64)
-        projected = operation(world, frame['mvp'], frame['width'], frame['height'], location, projection_profile=profile)
-        result = pairs, world, *projected
+        from .... import tape
+        result = tape.project(mesh,ids,frame,profile)
+        if result is None:
+            pairs = np.asarray(mesh['edges'][ids], dtype=np.int64)
+            world = np.asarray(mesh['vertices'][pairs], dtype=np.float64)
+            projected = operation(world, frame['mvp'], frame['width'], frame['height'], location, projection_profile=profile)
+            result = pairs, world, *projected
         self.metrics['phase_source_projection_wall_seconds'] += perf_counter()-started
         self.metrics['phase_source_projection_builds'] += 1
         self.metrics['phase_source_projection_rows'] += len(ids)

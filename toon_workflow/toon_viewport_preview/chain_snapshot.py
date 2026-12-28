@@ -103,9 +103,19 @@ def snapshot_steps(geometry, plan, view, mvp, perspective, width, height, scale,
             yield dict(stage='chain-snapshot',object=mesh.name,field=key)
         if boundary_enabled:
             if wire_present or edge_active:row['original_edge_count']=int(mesh.original_edge_count)
-            if edge_active:
-                row['edge_predicates']=object_view.predicates(mesh,index,view,perspective,object_partition)
-            row['resolved_kinds']=np.array(mesh.categories(view,perspective),copy=True)
+            from .edge_sources import live_edges
+            shared=live_edges(mesh,view,perspective) if share_geometry and edge_active else None
+            if shared is not None:
+                signature,row['resolved_kinds'],facing,values=shared
+                row['_live_facing']=signature,row['normals'],row['centers'],facing
+                row['edge_predicates']=dict(values)
+                if object_partition is not None:
+                    row['edge_predicates'].update(object_parent=object_partition['parents'][index],
+                                                  object_open=object_partition['opened'][index])
+            else:
+                if edge_active:
+                    row['edge_predicates']=object_view.predicates(mesh,index,view,perspective,object_partition)
+                row['resolved_kinds']=np.array(mesh.categories(view,perspective),copy=True)
             yield dict(stage='chain-snapshot',object=mesh.name,field='resolved_kinds')
         row['face_material_names']=_snapshot_array(mesh.face_material_names,share_geometry)
         proof = bind_phase_palette(getattr(mesh, '_phase_face_palette', None),

@@ -76,7 +76,17 @@ def function_references(clip,parameters,alpha_map,curve,alpha_scale,width,height
     return references
 
 
-def merge(rows):
+def merge(rows, *, owned_ids=False):
+    if not owned_ids and len(rows)==1:
+        from . import stream_index as si
+        if si.active.get():
+            item=rows[0]
+            refs=item.get('alpha_references')
+            column=item.get('alpha_source_ids')
+            if (type(refs) is columns.References and len(refs) and
+                si.valid(column,(len(item['projected']),),np.int64) and
+                column.min(initial=-1)>=-1 and column.max(initial=-1)<len(refs)):
+                return dict(alpha_references=refs,alpha_source_ids=column)
     references=[];ids=[];count=0
     for row in rows:
         refs=row.get('alpha_references',[])
@@ -237,9 +247,41 @@ def _compact_descriptors(descriptors,ids):
     return rows[first[order]].reshape(-1,4),len(source_ids)
 
 
-def pack_steps(layers):
+def _live_descriptors(descriptors,ids):
+    """Compact validated references in linear time, retaining variable rows.
+
+    A uniform reference returns its constant before using xy or any other
+    field in completeSourceAlpha. Share only bit-identical scalar results.
+    """
+    valid=ids>=0
+    if valid.all():
+        valid=slice(None)
+    keys=ids[valid].astype(np.intp,copy=False)
+    block=descriptors.reshape(-1,4,4)
+    used=np.zeros(len(block),bool)
+    used[keys]=True
+    present=np.flatnonzero(used)
+    scalars=block[present,1,3]
+    constants=scalars>=0.
+    locations=present[constants]
+    if not len(locations) and len(present)==len(block):
+        return block.copy().reshape(-1,4),len(present)
+    bits=scalars[constants].view(np.uint32)
+    if len(bits) and (bits==bits[0]).all():
+        first,inverse=slice(0,1),np.zeros(len(bits),np.int32)
+    else:
+        _,first,inverse=np.unique(bits,return_index=True,return_inverse=True)
+    selected=np.concatenate((locations[first],present[~constants]))
+    remap=np.empty(len(block),np.int32)
+    remap[selected]=np.arange(len(selected),dtype=np.int32)
+    remap[locations]=inverse.ravel()
+    ids[valid]=remap[keys]
+    return block[selected].reshape(-1,4),len(present)
+
+
+def pack_steps(layers,*,live=False):
     """Validate and pack one frame in bounded reference batches."""
-    merged = merge(layers)
+    merged = merge(layers, owned_ids=True)
     refs = merged['alpha_references']
     ids = merged['alpha_source_ids']
     if 4 * len(refs) >= LIMIT:
@@ -330,7 +372,8 @@ def pack_steps(layers):
                 packed[:, :2] = values
                 knots.append(packed)
                 offset += count
-    descriptors, used_count = _compact_descriptors(descriptors, ids)
+    compact = _live_descriptors if live else _compact_descriptors
+    descriptors, used_count = compact(descriptors, ids)
     packed_count = len(descriptors)//4
     ids_by_layer = []
     start = 0

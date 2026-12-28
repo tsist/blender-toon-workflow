@@ -183,7 +183,8 @@ class _TriangleIndex:
                 self.tags[mesh.face_offset:mesh.face_offset+len(polygons)] = len(self.rows)
                 self.rows.append((tuple(mesh.selector_meta['objects']), str(materials[0]), bool(getattr(mesh,'holdout',False))))
                 continue
-            unique,inverse=np.unique(materials,return_inverse=True)
+            from .chain_compute import _material_indices
+            unique,inverse=_material_indices(materials)
             start=len(self.rows)
             objects=tuple(mesh.selector_meta['objects'])
             held=bool(getattr(mesh,'holdout',False))
@@ -247,16 +248,41 @@ def _triangle_index(geometry):
     return index
 
 
-def _policy_table(index,rows,policies,mask_groups,checkpoint=None):
+class _PolicyBits:
+    """Two boolean flags per triangle. Exact integers below 2**16 in RGBA32F."""
+    __slots__=('texels',)
+    def __init__(self, flags):
+        count=len(flags)
+        self.texels=np.zeros((max(1,(count+31)//32),4),np.float32)
+        data=np.packbits(flags,bitorder='little')
+        if len(data)&1:
+            data=np.r_[data,np.uint8(0)]
+        self.texels.ravel()[:len(data)//2]=data.view('<u2')
+
+
+def live_texels(table):
+    if isinstance(table,_PolicyBits):
+        return table.texels
+    # In-memory fallback producers can still return ordinary float tables.
+    if len(table)==1 and not table[0].any():
+        return table
+    return _PolicyBits(np.asarray(table)[:,:2]>.5).texels
+
+
+def _policy_table(index,rows,policies,mask_groups,checkpoint=None,*,live=False):
     if not policies:return np.zeros((1,4),np.float32)
     stride=index.stride
     need(len(policies)*stride<_POLICY_ADDRESS_LIMIT,'Line function GPU policy address exceeds exact float32 range')
-    flags=np.zeros((len(policies)*stride,4),np.float32)
+    flags=(np.zeros((len(policies)*stride,2),np.bool_) if live else
+           np.zeros((len(policies)*stride,4),np.float32))
     bit_by_group,bits=index.masks(mask_groups)
     held=np.asarray([row[3] for row in rows],bool)
     authored=[(i,row[2]) for i,row in enumerate(rows) if row[2]]
     targets={row['id']:{field:{key(ref) for ref in row[field]} for field in LISTS[1:]}
              for _,row in authored}
+    # Different Lines can select identical decisions. Reuse complete flag
+    # columns in this call only, never across frames or visibility edits.
+    patterns={}
     for (objects,materials,group),offset in policies.items():
         if checkpoint is not None:checkpoint()
         promoted=np.zeros(len(rows),bool)
@@ -270,13 +296,25 @@ def _policy_table(index,rows,policies,mask_groups,checkpoint=None):
             masked[i]|=not unconditional and row['mask_hidden_lines_of_targets'] and bool(
                 obj&refs['mask_objects'] or mat&refs['mask_materials'])
         table=flags[offset:offset+stride]
+        if live:
+            own=bit_by_group.get(group,np.uint32(0))
+            signature=(promoted.tobytes(),masked.tobytes(),int(own))
+            previous=patterns.get(signature)
+            if previous is not None:
+                table[:]=previous
+                continue
+            if promoted.any():table[:,0]=promoted[index.tags]
+            if masked.any():table[:,1]=masked[index.tags]
+            if bits is not None:table[:,1]|=(bits&~own)!=0
+            if len(rows)<=8192 and len(patterns)<32:patterns[signature]=table
+            continue
         table[:,0]=promoted[index.tags]
         tag_masked=masked[index.tags]
         if bits is not None:
             own_bit=bit_by_group.get(group,np.uint32(0))
             tag_masked|=(bits&~own_bit)!=0
         table[:,1]=tag_masked
-    return flags
+    return _PolicyBits(flags) if live else flags
 
 
 def _policy_representatives(layer, supports, index, first, end):
@@ -371,6 +409,6 @@ def apply(geometry,plan,layers,*,checkpoint=None):
         layer['alphas']=layer['alphas'].copy();layer['alphas'][disabled]=0
         layer['widths']=layer['widths'].copy();layer['widths'][disabled]=0
         layer['rgb_endpoints']=np.repeat(rgb[:,None,:],2,axis=1);layer['line_function_policy']=ids
-    packed=_policy_table(index,rows,policies,masks,checkpoint)
+    packed=_policy_table(index,rows,policies,masks,checkpoint,live=bool(getattr(geometry,'live_profiles',None)))
     for layer in layers:layer['line_function_table']=packed
     return layers

@@ -56,8 +56,11 @@ def _settings_copy(scene,plan):
     key=scene.as_pointer();stamp=(id(plan),settings.preset_revision,raw)
     cached=_RUNTIME.get(key)
     if cached is None or cached[0]!=stamp:
-        unused,payload=read_controls(scene,plan);_remember(_RUNTIME,key,(stamp,payload['patterns']))
-    return copy.deepcopy(_RUNTIME[key][1])
+        # The runtime consumes only the validated scalar patterns. Do not
+        # duplicate all brush bindings only to immediately discard them.
+        payload=controls.normalize(chain_ui._recover(scene,plan),chain_ui._decode(raw))
+        _remember(_RUNTIME,key,(stamp,payload['patterns']))
+    return {name:row.copy() for name,row in _RUNTIME[key][1].items()}
 
 def _rows(settings):
     return [dict(name=item.name,label=item.label,**{field:getattr(item,field) for field in _FIELDS}) for item in settings.dashes]

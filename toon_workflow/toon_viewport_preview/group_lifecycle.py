@@ -89,7 +89,42 @@ def active(document, groups):
 
 
 def native_view(document, ids):
-    result = copy.deepcopy(document)
+    return _filter_native(copy.deepcopy(document), ids)
+
+
+def _recovery_view(document, ids):
+    """Only the autonomous branch inspects and discards the filtered view.
+
+    Clone every mapping written by _filter_native. Filtered lists replace
+    their originals in the new mappings. No shared record may escape to a
+    native callback or be returned to public native_view callers.
+    """
+    inputs = document.get('inputs') if type(document) is dict else None
+    if type(inputs) is not dict or inputs.get('autonomous_origin') != 'toon.autonomous-style.v1':
+        return native_view(document, ids)
+    request = document.get('request')
+    projection = inputs.get('projection')
+    if type(request) is not dict or type(projection) is not dict:
+        return native_view(document, ids)
+    editor = projection.get('editor_document')
+    keys = ('boundary', 'intersection', 'edge_sources', 'intersection_sources',
+            'wire_sources', 'selector_bindings')
+    sections = {key: request[key] for key in keys if key in request}
+    parents = (document, request, inputs, projection, editor, *sections.values())
+    if (any(type(parent) is not dict for parent in parents)
+            or len({id(parent) for parent in parents}) != len(parents)):
+        return native_view(document, ids)
+    result = document.copy()
+    result['request'] = request.copy()
+    for key, section in sections.items():
+        result['request'][key] = section.copy()
+    result['inputs'] = inputs.copy()
+    result['inputs']['projection'] = projection.copy()
+    result['inputs']['projection']['editor_document'] = editor.copy()
+    return _filter_native(result, ids)
+
+
+def _filter_native(result, ids):
     request = result['request'];request.pop(KEY)
     editor = result['inputs']['projection']['editor_document']
     editor['groups'] = [g for g in editor['groups'] if g['uid'] not in ids]
@@ -109,11 +144,11 @@ def native_view(document, ids):
     return result
 
 
-def recover(document, native_recover):
+def recover(document, native_recover, *, _intersections=None, _clone=copy.deepcopy):
     from .wire_brush_import import project_editor_brush
     from . import source_bindings as B, wire_sources
     ext = records(document);own = {r['group']: r for r in ext['authored']}
-    base = native_view(document, own)
+    base = _recovery_view(document, own)
     if document['inputs'].get('autonomous_origin') == 'toon.autonomous-style.v1':
         need(document['inputs'].get('full_preset') is None, 'Autonomous style cannot retain captured native payload')
         need(not base['request']['boundary']['groups'] and not base['inputs']['projection']['editor_document']['groups']
@@ -145,7 +180,7 @@ def recover(document, native_recover):
     # Global editor UIDs remain unique across native and owned groups.
     uids = [b['uid'] for g in editors.values() for b in g['brushes'].values()]
     need(len(uids) == len(set(uids)), 'Duplicate editor brush UID')
-    edges, intersections = E.records(document), I.records(document)
+    edges, intersections = E.records(document), (I.records(document) if _intersections is None else _intersections)
     aliases = document['request']['boundary_aliases']
     for position, (gid, row) in enumerate(own.items()):
         need(gid in editors and gid not in result['groups'] and gid in edges and gid in intersections, 'Owned group lacks complete authors')
@@ -161,12 +196,15 @@ def recover(document, native_recover):
              and len({a['slot'] for a in own_aliases})==len(expected), 'Owned boundary aliases disagree')
         result['groups'][gid] = dict(group_id=gid, origin='authored', line_set_node=None, line=None,
             lineset_id=boundary.get('line_set_id',1), is_weld_edges=False, native_line_set_pointer=None, source_alias_pointer=None)
+        # Reuse only the projection already checked against this
+        # group's boundary. Intersection descriptors are still validated.
+        projected = {}
         for actual, meta in row['brushes'].items():
             slot = E.slot_for(actual);brush = editor['brushes'][slot]
             descriptor=edges[gid]['authors'][slot]
             need(descriptor==dict(source_brush=actual,channel=meta['channel'],mode='DEFAULT' if meta['role']=='DEFAULT' else 'SPECIFIC',
                  category='outline' if meta['role'] in ('DEFAULT','intersection') else meta['role']), 'Owned edge descriptor disagrees')
-            numeric = project_editor_brush(brush)
+            numeric = projected[actual] = project_editor_brush(brush)
             need(boundary.get(slot)==numeric, 'Owned numeric brush differs from editor author')
             if meta['channel']=='VISIBLE' and meta['role']=='DEFAULT':
                 need({k:v for k,v in editor['brushes']['brush'].items() if k!='uid'}=={k:v for k,v in brush.items() if k!='uid'}
@@ -177,7 +215,7 @@ def recover(document, native_recover):
                 source_brush_key=(editor['label'] or gid)+' · '+meta['channel']+' · '+meta['role'],source_detail_key=actual,
                 source_identity_sha256=hashlib.sha256(B._canonical(['autonomous-defaults.v1',gid,meta['channel'],meta['role']])).hexdigest(),
                 source_brush_pointer=pointer,source_detail_pointer=pointer,detail_properties=props,
-                curves={k:copy.deepcopy(brush[k]) for k in ('size_curve','alpha_curve')},
+                curves={k:_clone(brush[k]) for k in ('size_curve','alpha_curve')},
                 chain_parameters_native=copy.deepcopy(meta['chain']),simple_shape_native=copy.deepcopy(meta['shape']),
                 initial_amount=meta['initial_amount'])
         for slot, actual in expected.items():
@@ -195,7 +233,7 @@ def recover(document, native_recover):
                  and author['source_mode']==('DEFAULT' if meta['role']=='DEFAULT' else 'SPECIFIC')
                  and meta['role'] in ('DEFAULT','intersection'), 'Owned IX descriptor disagrees')
             brush=editor['brushes'][E.slot_for(actual)]
-            numeric=project_editor_brush(brush);numeric.pop('native_size');numeric['width_px']=brush['native_size']*author['reference_units']*editor['coverage_extent_factor']
+            numeric=projected[actual].copy();numeric.pop('native_size');numeric['width_px']=brush['native_size']*author['reference_units']*editor['coverage_extent_factor']
             need(author['brush']==numeric and author['curves']=={k:brush[k] for k in ('size_curve','alpha_curve')}, 'Owned IX author differs')
             result['routes'].append(dict(kind='intersection',group_id=gid,slot=slot,actual_brush_id=actual,origin='authored',
                 source_brush_key=result['actuals'][actual]['source_brush_key'],source_detail_key=actual,native_route_pointer=None))

@@ -228,6 +228,51 @@ def _project_columns(objects, camera, captured, open_edges, geom, reduce_inciden
     return _Rows(blocks), report, masks
 
 
+
+_run_ax=None
+def _chords_ax(block,points,mvp,near,far,minimum,width,height,adapter):
+    if _run_ax is None:return None
+    try:
+        return _submit_ax(block,points,mvp,near,far,minimum,width,height,adapter)
+    except (MemoryError,FloatingPointError,OverflowError):
+        return None
+
+def _submit_ax(block,points,mvp,near,far,minimum,width,height,adapter):
+    pairs=block.pairs
+    if (type(points) is not np.ndarray or points.dtype!=np.float64 or points.ndim!=2
+        or points.shape[1]!=3 or not 0<len(points)<=2000000
+        or type(mvp) is not np.ndarray or mvp.shape!=(4,4) or mvp.dtype!=np.float64
+        or type(pairs) is not np.ndarray or pairs.dtype!=np.int64 or pairs.ndim!=2
+        or pairs.shape[1]!=2 or not 64<=len(pairs)<=65536
+        or type(width) is not int or type(height) is not int
+        or type(minimum) not in (float,np.float64)
+        # A dot initialized with +0 may differ from the first product only
+        # when every term, including the final translation, is negative zero.
+        or (mvp[0,3]==0. and np.signbit(mvp[0,3]))
+        or (mvp[1,3]==0. and np.signbit(mvp[1,3]))
+        or not (mvp.flags.c_contiguous or mvp.flags.f_contiguous) or not mvp.flags.aligned
+        or any(not col.flags.c_contiguous or not col.flags.aligned for col in (points,pairs))
+        or np.geterr()!={'divide':'warn','over':'warn','under':'ignore','invalid':'warn'}):
+
+        return None
+    try:
+        n=len(pairs)
+        mvp=np.ascontiguousarray(mvp)
+        params=np.asarray([near,far,minimum,width,height],np.float64)
+        out=tuple(np.empty(shape,np.float64) for shape in
+                ((n,2,3),(n,2,2),(n,2),(n,2),(n,2)))
+        job=(ct.c_int64*13)(len(points),n,*(x.ctypes.data for x in (points,pairs,mvp,params,*out)),0,0)
+        if not _run_ax(job):
+
+            return None
+
+        columns=adapter._SourceColumns(*out[:3],interval=out[3],clip_w=out[4])
+        return _Block(block.object_id,block.pairs.copy(),block.original.copy(),
+                      block.silhouette.copy(),block.local.copy(),block.support.copy(),columns)
+    except (MemoryError,FloatingPointError,OverflowError):
+
+        return None
+
 def _clip_sources(records, meshes, object_mesh, mvp, parameters, minimum, width, height, geometry, adapter, checkpoint):
     result = []
     stats = dict(clipped=0, rejected=0)
@@ -236,6 +281,11 @@ def _clip_sources(records, meshes, object_mesh, mvp, parameters, minimum, width,
         if checkpoint is not None:
             checkpoint()
         points = np.asarray(meshes[object_mesh[block.object_id]]['vertices'], dtype=np.float64)
+        fast_ax=_chords_ax(block,points,mvp,near,far,minimum,width,height,adapter)
+        if checkpoint is not None:checkpoint()
+        if fast_ax is not None:
+            result.append(fast_ax)
+            continue
         ends = points[block.pairs]
         clip = geometry._chord_transform(ends,mvp)
         intervals, alive = geometry._depth_intervals(clip[:,:,3],near,far)

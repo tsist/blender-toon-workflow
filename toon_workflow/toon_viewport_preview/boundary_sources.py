@@ -562,6 +562,19 @@ def _owner_and_sides(row, groups, kind_gate, frame):
     return owner, sides
 
 
+def viewport_metric_w(clip, mvp):
+    w = clip[:, :, 3]
+    if np.any(np.asarray(mvp)[3,:3]) and np.any(clip[:, :, 2] + w < 0.):
+        # Use the near plane as a finite continuation for arc lengths and
+        # weld identities outside the frustum. A vertex shared by two edges
+        # must get the same metric on both. Never mutate actual geometry.
+        inverse = np.linalg.inv(np.asarray(mvp, np.float64))
+        near_inverse = inverse[3, 3] - inverse[3, 2]
+        _need(np.isfinite(near_inverse) and near_inverse > 0., 'Invalid near projection')
+        w = np.maximum(w, 1. / near_inverse)
+    return w
+
+
 def _project_strict(world, mvp, width, height, location, *, projection_profile='strict'):
     """Full-source finite positive-w projection; strict keeps its legacy near gate."""
     _need(bool(np.isfinite(world).all()),
@@ -571,7 +584,7 @@ def _project_strict(world, mvp, width, height, location, *, projection_profile='
     clip = homogeneous @ np.asarray(mvp, dtype=np.float64).T
     _need(bool(np.isfinite(clip).all()),
           'non-finite full-MVP clip coordinate at ' + location)
-    w = clip[:, :, 3]
+    w = viewport_metric_w(clip, mvp) if projection_profile == 'viewport_chain' else clip[:, :, 3]
     bad_w = np.flatnonzero(~(w > 0.0).all(axis=1))
     if len(bad_w):
         index = int(bad_w[0])
@@ -708,7 +721,7 @@ def build_boundary_sources(*, meshes, frame, plan, settings, capture_id,
     _need(type(include_linker_sources) is bool,
           'include_linker_sources must be boolean')
     _need(type(projection_profile) is str
-          and projection_profile in ('strict', 'positive_w_unclipped'),
+          and projection_profile in ('strict', 'positive_w_unclipped', 'viewport_chain'),
           'unknown boundary source projection_profile')
     if enabled_actuals is not None:
         _need(type(enabled_actuals) in (set, frozenset, list, tuple),

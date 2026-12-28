@@ -169,6 +169,12 @@ def triangle_intervals_batch(index, ids, ends, depths, intervals, stats, *, chec
                 continue
             left, right = exact
             left_f, right_f = float(left), float(right)
+            if left_f == right_f and np.isfinite(left_f):
+                from .analytic_visibility import _live_projection
+                if _live_projection.get():
+                    live[j] = False
+                    stats['viewport_point_contacts'] = stats.get('viewport_point_contacts', 0) + 1
+                    continue
             if not (np.isfinite(left_f) and np.isfinite(right_f) and left_f < right_f):
                 raise UnresolvedVisibility('Positive exact clipped piece is not representable in float64')
             lo[j], hi[j] = left_f, right_f

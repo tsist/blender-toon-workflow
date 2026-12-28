@@ -100,17 +100,19 @@ def write_block(refs, first, end, descriptors, tables, knots, offset, limit, max
     curves = refs.curves.rows
     constant = np.asarray([curve.constant for curve in curves], np.float64)[codes]
     same_phase = phase[:, 0] == phase[:, 1]
-    for code in np.unique(codes[same_phase]):
+    for code in (np.unique(codes[same_phase]) if same_phase.any() else ()):
         selected = same_phase & (codes == code)
         curve = curves[code]
         constant[selected] = np.interp(phase[selected, 0], curve.positions, curve.values)
     uniform = np.full(end - first, -1., np.float64)
-    zeros = (scale == 0) | np.all(maps == 0, axis=1)
+    zeros = (scale == 0) | ((maps[:, 0] == 0) & (maps[:, 1] == 0))
     same = (maps[:, 0] == maps[:, 1]) & ~np.isnan(constant) & ~zeros
     uniform[zeros] = 0.
     uniform[same] = maps[same, 0] * constant[same] * scale[same]
     gpu_xy = xy.astype(np.float32).astype(np.float64)
-    point = np.max(abs(gpu_xy[:, 1] - gpu_xy[:, 0]), axis=1) <= np.finfo(np.float32).tiny
+    tiny = np.finfo(np.float32).tiny
+    point = ((abs(gpu_xy[:, 1, 0] - gpu_xy[:, 0, 0]) <= tiny) &
+             (abs(gpu_xy[:, 1, 1] - gpu_xy[:, 0, 1]) <= tiny))
     maximum = np.where(uniform >= 0, uniform, 1.)
     for local in np.flatnonzero(point & (uniform < 0)):
         maximum[local] = maximum_fn(refs[first + local]['function'])
@@ -122,8 +124,15 @@ def write_block(refs, first, end, descriptors, tables, knots, offset, limit, max
     output[:, 3, :2], output[:, 3, 2], output[:, 3, 3] = phase, scale, 1.
 
     variable = np.flatnonzero(uniform < 0)
-    _, first_instances = np.unique(codes[variable], return_index=True)
-    for local in variable[np.sort(first_instances)]:
+    if not len(variable):
+        return offset, int(np.count_nonzero(point))
+    variable_codes = codes[variable]
+    if (variable_codes == variable_codes[0]).all():
+        first_rows = variable[:1]
+    else:
+        _, first_instances = np.unique(variable_codes, return_index=True)
+        first_rows = variable[np.sort(first_instances)]
+    for local in first_rows:
         code = codes[local]
         curve = curves[code]
         if curve.packed_key not in tables:

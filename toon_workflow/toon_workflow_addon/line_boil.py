@@ -39,7 +39,8 @@ def _redraw(settings, _context):
     scene = settings.id_data
     from .backend import pencil as pencil_backend
     fixed = pencil_backend('fixed_camera_playback')
-    fixed.line_changed(scene)
+    # Fixed-view line options omit the independent redraw controls.
+    fixed.line_changed(scene, force=True)
     playback = pencil_backend('playback_cache')
     session = playback.owner(scene)
     if session is not None:

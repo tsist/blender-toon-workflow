@@ -11,6 +11,12 @@ vec4 brushPrimitive(int row){
     if(brushCompact==0)return brushRecord(32+primitive*21+row);
     if(row==0)return brushRecord(4);
     if(row==1)return brushRecord(5);
+    if(brushCompact==2){
+        if(row==18)return vec4(1.0,1.0,0.0,0.0);
+        if(row>=8 && row<18)return vec4(1.0);
+        if(row==19)return vec4(1.0,1.0,1.0,0.0);
+        return vec4(0.0);
+    }
     if(row==2)return brushRecord(32+primitive*3);
     if(row==18)return brushRecord(33+primitive*3);
     if(row==20)return brushRecord(34+primitive*3);

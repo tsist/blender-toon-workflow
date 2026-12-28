@@ -232,9 +232,13 @@ class FrameBatch:
                 job.destination['alpha_source_ids'] = lease.array(native.source_ids, np.int64, (count,))
                 self.metrics['brush_frame_native_alpha_ids'] += count
                 sealed.add('alpha_source_ids')
-            for name in self.brush.PRIMITIVE_KEYS:
-                if name in layer and name not in sealed:
-                    job.destination[name] = np.asarray(layer[name])[parents]
+            from .... import stream_index
+            source={name:layer[name] for name in self.brush.PRIMITIVE_KEYS if name in layer and name not in sealed}
+            columns=stream_index.mapped(parents,len(layer['projected']),source)
+            if columns is None:
+                for name,values in source.items():job.destination[name]=np.asarray(values)[parents]
+            else:
+                job.destination.update(columns)
             job.report['output_primitives'] = count
         self.metrics['resident_brush_publish_seconds'] += perf_counter()-start
 
@@ -249,6 +253,15 @@ def install(pencil, dll, stack, metrics, *, cancel_address=None, enabled=True, a
     if not enabled or not qualified_numpy():
         return
     brush = pencil('brush_engine')
+    try:
+        _bounds=dll.toon_run_bounds_bh
+    except AttributeError:
+        _bounds=None
+    if _bounds is not None:
+        _bounds.argtypes=[I,I,P,P,P,P,P,P,P]
+        _bounds.restype=ct.c_int
+        stack.enter_context(patch.object(pencil('strokes'),'_union_bh',_bounds))
+
     native = Native(dll if native_dll is None else native_dll, resident, pencil('source_alpha_columns').References)
     legacy = resident.FrameBatch
     active = ContextVar('resident_brush_frame_eligible', default=False)

@@ -25,12 +25,29 @@ def capture_once(capture, graph, *, connectivity_cache=None, enabled=True):
         return capture(graph, connectivity_cache=connectivity_cache)
 
 
+_camera_job = ContextVar("toon_camera_authoritative_copy", default=False)
+
+
+def camera_capture(capture, graph, connectivity_cache):
+    """Always take the complete evaluated copy, once per instance per frame.
+
+    No certificate or borrowed geometry is shared. The ordinary connectivity
+    cache still compares the full input columns before each reuse.
+    """
+    token = _camera_job.set(True)
+    try:
+        return capture(graph, connectivity_cache=connectivity_cache)
+    finally:
+        _camera_job.reset(token)
+
+
 def wrap(authority, constructor, guarded):
     ledger = dict(copies=0, failures=0, copy_seconds=0.0)
     authority.metrics['capture_one_shot'] = ledger
 
     def run(row, obj, graph, **options):
-        if not _single.get() or graph.mode != 'RENDER' or options.get('connectivity_cache') is not None:
+        if graph.mode != 'RENDER' or (not _camera_job.get() and
+                (not _single.get() or options.get('connectivity_cache') is not None)):
             return guarded(row, obj, graph, **options)
         with authority.lock:
             token = authority.borrow.set(False)

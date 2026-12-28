@@ -30,7 +30,7 @@
 两个 GitHub 仓库并排放置，在 [blenderctl](https://github.com/tsist/blenderctl) 根目录打开 PowerShell 7。使用 Python 3.12 以上版本，把环境变量 `BLENDER_PATH` 设为 Blender 可执行文件的完整路径。这里使用公开仓库构建的插件清单，请勿混用相同版本号的其他构建。
 
 ```powershell
-$env:BLENDERCTL_TOON_1_5_1_BUNDLE = (Resolve-Path ../blender-toon-workflow/toon_workflow -ErrorAction Stop).Path
+$env:BLENDERCTL_TOON_1_5_1_BUNDLE = (Resolve-Path ../blender-toon-workflow-1.5.1/toon_workflow -ErrorAction Stop).Path
 $env:PYTHONUTF8 = '1'
 $ctl = './blenderctl.ps1'
 $opts = @('--blender', $env:BLENDER_PATH, '--edition', 'toon@1.5.1', 'toon-workflow')

@@ -16,6 +16,54 @@ from . import brush_engine,brush_gpu
 _LINE_BATCH_PRIMITIVES = 65536
 
 
+class _LiveLayers(list):
+    """Single-use upload data. Owned by a cancellable, detached frame."""
+    __slots__ = ('alpha', 'effects')
+
+
+def prepare_live_layers(layers, geometry, ink_mode, checkpoint):
+    # No renderer, GPU or Blender data in this path. Only a profile that
+    # already completed its interval cuts on the worker is eligible.
+    from . import holdout
+    if (not layers or '_toon_interval_clip' not in layers[0] or
+            (holdout.active(geometry) and not any('line_function_table' in l for l in layers))):
+        return layers
+    output = _LiveLayers(layers)
+    from . import stream_index
+    result=None
+    if stream_index.active.get():
+        try:result=stream_index.pack(output,source_alpha,checkpoint)
+        except MemoryError:result=None
+    if result is not None:
+        output.alpha=result
+    else:
+        alpha = source_alpha.pack_steps(output, live=True)
+        try:
+            while True:
+                checkpoint()
+                next(alpha)
+        except StopIteration as done:
+            output.alpha = done.value
+        finally:
+            alpha.close()
+    # Compact reduction layers commonly fit in a single header. Keep
+    # large textured brushes on the bounded streaming path as before.
+    remaining = 16 * 1024**2
+    output.effects = {}
+    for layer in output:
+        checkpoint()
+        layer['_live_filter'] = ink_mode(layer, geometry)
+        if layer.get('brush_effect_layout')!='reduction3.v1' or not len(layer['projected']):
+            continue
+        if (len(layer['projected'])*48+1024 > remaining or
+                any(m.get('image') for m in layer['brush_effect_author']['maps'].values())):
+            continue
+        effect = brush_engine.pack_for_raster(layer, constant_view=True)
+        remaining -= effect[0].nbytes + effect[1].nbytes
+        output.effects[id(layer)] = effect
+    return output
+
+
 def _line_records(layer, alpha_ids, matrix, first, end, extra):
     """One GPU record per source primitive, in the original draw order."""
     take = slice(first, end)
@@ -67,6 +115,13 @@ def _shader(inputs, constants, vertex, fragment, interface=None, samplers=(), de
         info.vertex_out(stage)
     if depth_write:info.depth_write('ANY')
     info.fragment_out(0,'VEC4','fragColor')
+    if depth_write and ('VEC4','intervalClip') in (interface or ()):
+        info.fragment_out(1,'FLOAT','detailOutput')
+        needle='fragColor=vec4(rgb*alpha,alpha);'
+        if fragment.count(needle)!=1 or 'intervalClip.w' in fragment:
+            raise ValueError('Unexpected brush shader')
+        fragment=fragment.replace(needle,needle+'detailOutput=alpha>=.15625?intervalClip.w*256.+floor(255.*alpha+.5):0.;')
+
     info.vertex_source(vertex);info.fragment_source(fragment)
     return gpu.shader.create_from_info(info)
 
@@ -83,7 +138,326 @@ def _gpu_state(width,height):
         gpu.state.blend_set(blend);gpu.state.depth_test_set(depth);gpu.state.depth_mask_set(mask)
 
 
+# Shared by the navigation and settled passes. The private motion
+# texture encodes the provenance of a sample in the sign of alpha.
+# Prove a pair of interrupted automatic strokes without drawing across
+# the gap. The two four-column witnesses share the weaker level. Every
+# accepted endpoint has at least six connected samples at any threshold.
+# Stack modes -1 and 5 have already checked each original channel's
+# antialiasing fringe, which may flatten after its first resolution.
+_INTERRUPTED_STROKES="""
+    float pairAlpha(ivec2 q){
+        SAMPLE_INK
+    }
+    vec3 pairColor(ivec2 q){
+        vec4 paint=texelFetch(PAINT_MAP,q,0);
+        return paint.rgb/max(abs(paint.a),.0001);
+    }
+    vec2 pairColumn(ivec2 q,ivec2 up){
+        return vec2(pairAlpha(q),pairAlpha(q+up));
+    }
+    float pairPeak(vec2 v){return max(v.x,v.y);}
+    // At threshold t require one sample per column and a second sample
+    // in at least two columns. Every retained patch then has at least
+    // six 8-connected samples at every level where it contributes.
+    float pairBlock(ivec2 q,ivec2 along,ivec2 up){
+        float high=0.,second=0.,floorValue=1.;
+        for(int j=0;j<4;j++){
+            vec2 v=pairColumn(q+j*along,up);
+            float a=min(v.x,v.y);
+            second=max(second,min(a,high));high=max(high,a);
+            floorValue=min(floorValue,pairPeak(v));
+        }
+        return min(second,floorValue);
+    }
+    // The whole two-lobe footprint must be isolated from longer strokes on
+    // all sides. Both ends test the very same border and threshold.
+    bool pairIsolated(ivec2 q,ivec2 b,ivec2 along,ivec2 up,int gap){
+        for(int i=-2;i<=3;++i){
+            if(pairAlpha(q-8*along+i*up)>.04 || pairAlpha(b+7*along+i*up)>.04)return false;
+        }
+        for(int j=-8;j<gap+8;++j){
+            ivec2 at=q+j*along;
+            if(pairAlpha(at-3*up)>.04 || pairAlpha(at+4*up)>.04)return false;
+        }
+        return true;
+    }
+    // Evaluate both rows of the very same rectangle from either side.
+    // A clipping test on the starting row alone would split a plateau.
+    bool pairRoom(ivec2 p,ivec2 up,ivec2 dims){
+        return all(greaterThanEqual(min(p,p+up),ivec2(13))) &&
+               all(lessThan(max(p,p+up),dims-13));
+    }
+    bool pairEvidence(ivec2 p,ivec2 stepDir,ivec2 up,float t){
+        int cover=0;
+        float low=1.,high=0.;
+        for(int i=0;i<5;++i){
+            ivec2 x=p+i*stepDir;
+            vec2 tap=pairColumn(x,up);
+            bvec2 activeTap=greaterThanEqual(tap,vec2(.25*t));
+            cover+=int(activeTap.x)+int(activeTap.y);
+            vec2 v=mix(vec2(1.),tap,activeTap);
+            low=min(low,min(v.x,v.y));high=max(high,pairPeak(tap));
+        }
+        return cover>=8 && high-low>=.08*high;
+    }
+    vec3 pairPigment(ivec2 p,ivec2 up){
+        vec2 v=pairColumn(p,up);
+        return pairColor(v.x>=v.y?p:p+up);
+    }
+    float partner(ivec2 origin,ivec2 along,ivec2 side,float answer,float peak,ivec2 dims){
+        // A canonical order keeps floating-point pigment sums identical
+        // even on the exact colour threshold.
+        ivec2 q=min(origin,origin+side),up=abs(side);
+        if(!pairRoom(q,up,dims))return answer;
+        float hole=0.;
+        for(int n=0;n<4;n++){
+            hole=max(hole,pairPeak(pairColumn(q+n*along,up)));
+            if(hole>.4*peak)break;
+            ivec2 b=q+(n+1)*along;
+            if(!pairRoom(b-along,up,dims))break;
+            float other=pairPeak(pairColumn(b,up));
+            if(other<.12 || other<=answer)continue;
+            float across=pairBlock(b,along,up);
+            float t=min(peak,across);
+            if(t<.12 || hole>.4*t || t<=answer || max(peak,across)>2.5*t)continue;
+            // A previously resolved channel has already lost its taper.
+            // Still require both connected cores, isolation and matching ink.
+            if(!FINAL_STACK && (!pairEvidence(q-along,-along,up,t) ||
+                                !pairEvidence(b,along,up,t)))continue;
+            vec3 diff=pairPigment(q-2*along,up)-pairPigment(b+along,up);
+            if(all(lessThanEqual(abs(diff),vec3(.16))) && pairIsolated(q,b,along,up,n+1))answer=t;
+        }
+        return answer;
+    }
+    float supported(ivec2 p,ivec2 dims,float alpha){
+        float answer=supportedBase(p,dims,alpha);
+        if(answer>=alpha || alpha<.12 || any(lessThan(p,ivec2(5))) ||
+           any(greaterThanEqual(p,dims-5)))return answer;
+        for(int axis=0;axis<4;axis++){
+            ivec2 along=(axis<2?1:-1)*((axis&1)==0?ivec2(1,0):ivec2(0,1));
+            for(int signY=-1;signY<=1;signY+=2){
+                ivec2 up=signY*along.yx;
+                // The gap must be dimmer than every intervening column.
+                // Find a possible valley before sampling a whole footprint.
+                float run=1.;
+                for(int j=1;j<=5;j++){
+                    ivec2 q=p+j*along;
+                    float v=pairPeak(pairColumn(q,up));
+                    if(v<=.4*run){
+                        float peak=pairBlock(q-4*along,along,up);
+                        if(peak>answer && peak>=.12 && v<=.4*peak){
+                            answer=partner(q,along,up,answer,peak,dims);
+                            if(answer>=alpha)return alpha;
+                        }
+                    }
+                    if(v<.12 || v<=answer)break;
+                    run=min(run,v);
+                }
+            }
+        }
+        return min(alpha,answer);
+    }
+"""
+
+
+def _interrupted_support(original,motion):
+    if motion:
+        alpha='float a=abs(texelFetch(lines,q,0).a);return a>1.?0.:a;'
+    else:
+        alpha='return sourceMode==4?texelFetch(autoImage,q,0).r:texelFetch(inkImage,q,0).a;'
+    extra=_INTERRUPTED_STROKES.replace('SAMPLE_INK',alpha).replace('PAINT_MAP','lines' if motion else 'inkImage')
+    extra=extra.replace('FINAL_STACK','false' if motion else '(sourceMode==5 || sourceMode<0)')
+    return original+extra
+
+
+def _opening_kernel(*,motion=False,detail=False):
+    code="""
+        // Connected grayscale opening. At every coverage level, a generated
+        // component needs 13 sites spanning 6px OR an 8px span. A fringe can admit
+        // a faint taper, but cannot certify a brighter isolated centre.
+        // The first satisfying bottleneck gives max(min(A13,D6),D8).
+        // In motion, thin depth discontinuities can fake an 8px run.
+        // Require another 13-site footprint at 1/4 of its coverage. Never
+        // apply this restriction to explicit pen marks or settled hairlines.
+        const bool checkFringe=CHECK_MOVING_FRINGE;
+        float supportedBase(ivec2 p, ivec2 dims, float alpha){
+            // Return the actual bottleneck alpha. Multiplying a ratio
+            // back into alpha can round adjacent pixels to different half
+            // floats, breaking a plateau into isolated 1px and 3px islands.
+            // An 8x8 superlevel patch fits into two uints. Only positive
+            // certificates skip the exact traversal: fail closed at borders
+            // and use the same 8-connectivity for both paths.
+            if(all(greaterThanEqual(p,ivec2(3))) && all(lessThan(p,dims-4))){
+                uvec2 bits=uvec2(0u),fringe=uvec2(0u);
+                for(int j=0;j<4;++j){
+                    uint pair=0u,faint=0u;
+                    for(int i=0;i<4;++i){
+                        vec2 uv=vec2(p+ivec2(2*i-2,2*j-2))/vec2(dims);
+                        vec4 taps=textureGather(inkImage,uv,3);
+                        uvec4 v=uvec4(greaterThanEqual(taps,vec4(alpha)));
+                        pair|=(v.w|(v.z<<1u)|(v.x<<8u)|(v.y<<9u))<<uint(i*2);
+                        if(checkFringe){
+                            uvec4 f=uvec4(greaterThanEqual(taps,vec4(alpha*.25)));
+                            faint|=(f.w|(f.z<<1u)|(f.x<<8u)|(f.y<<9u))<<uint(i*2);
+                        }
+                    }
+                    bits[j>>1]|=pair<<uint((j&1)*16);
+                    fringe[j>>1]|=faint<<uint((j&1)*16);
+                }
+                uvec2 fill=uvec2(1u<<27u,0u);
+                for(int k=0;k<4;++k){
+                    uvec2 h=fill|((fill&0x7f7f7f7fu)<<1u)|((fill&0xfefefefeu)>>1u);
+                    fill=(h|(h<<8u)|(h>>8u)|uvec2(h.y<<24u,h.x>>24u))&bits;
+                }
+                uint columns=fill.x|fill.y;
+                columns|=columns>>16u;
+                columns=(columns|(columns>>8u))&255u;
+                int dx=findMSB(columns)-findLSB(columns);
+                int dy=4+(findMSB(fill.y)>>3)-(findLSB(fill.x)>>3);
+                int span=max(dx,dy);
+                if(span>=5 && bitCount(fill.x)+bitCount(fill.y)>=13)return alpha;
+                if(span>=7){
+                    if(!checkFringe)return alpha;
+                    // Expand from the whole certified bright component.
+                    for(int k=0;k<2;++k){
+                        uvec2 h=fill|((fill&0x7f7f7f7fu)<<1u)|((fill&0xfefefefeu)>>1u);
+                        fill=(h|(h<<8u)|(h>>8u)|uvec2(h.y<<24u,h.x>>24u))&fringe;
+                    }
+                    if(bitCount(fill.x)+bitCount(fill.y)>=13)return alpha;
+                }
+            }
+            float peak=alpha,longPeak=0.;
+            ivec2 lo=p,hi=p;
+            // Unresolved support fits either in 5x5 or within 12 sites
+            // with at most 11 intervening steps. One extra site decides a
+            // 5x5 block. The frontier fits injectively into a 16x16 mask.
+            uint used[8];
+            for(int k=0;k<8;++k)used[k]=0u;
+            used[(p.y>>1)&7]=1u<<uint((p.x&15)+16*(p.y&1));
+            ivec2 visited[25];
+            visited[0]=p;
+            for(int count=1;count<26;++count){
+                float best=0.;
+                ivec2 nextPoint=p;
+                for(int j=count-1;j>=0 && best<peak;--j){
+                    ivec2 center=visited[j];
+                    for(int h=0;h<3 && best<peak;++h){
+                        int row=center.y+h-1;
+                        if(uint(row)>=uint(dims.y))continue;
+                        uint occupied=used[(row>>1)&7]>>uint(16*(row&1));
+                        for(int k=-1;k<=1;++k){
+                            ivec2 q=ivec2(center.x+k,row);
+                            if(uint(q.x)>=uint(dims.x) || (occupied&(1u<<uint(q.x&15)))!=0u)continue;
+                            float a=texelFetch(inkImage,q,0).a;
+                            if(a<=best)continue;
+                            best=a;nextPoint=q;
+                            if(best>=peak)break;
+                        }
+                    }
+                }
+                if(best<=0.)return 0.;
+                peak=min(peak,best);
+                lo=min(lo,nextPoint);hi=max(hi,nextPoint);
+                int span=max(hi.x-lo.x,hi.y-lo.y);
+                // A 26th distinct pixel cannot fit inside a 5x5 box.
+                if(span>=7){
+                    if(!checkFringe)return peak;
+                    longPeak=max(longPeak,peak);
+                }
+                if(count>=25 || (count>=12 && span>=5))return max(peak,min(longPeak,4.*peak));
+                used[(nextPoint.y>>1)&7]|=1u<<uint((nextPoint.x&15)+16*(nextPoint.y&1));
+                visited[count]=nextPoint;
+            }
+            return peak;
+        }
+    """
+    code=code.replace('CHECK_MOVING_FRINGE','true' if motion else 'false')
+    if motion:
+        # A value above one denotes a pen-only pixel, not automatic support.
+        code=code.replace('vec4 taps=textureGather(inkImage,uv,3);',
+            'vec4 taps=abs(textureGather(lines,uv,3));taps=mix(taps,vec4(0.),greaterThan(taps,vec4(1.)));')
+        code=code.replace('float a=texelFetch(inkImage,q,0).a;',
+            'float a=abs(texelFetch(lines,q,0).a);if(a>1.)continue;')
+        return _interrupted_support(code,True)
+    code=code.replace('textureGather(inkImage,uv,3)',
+        '(sourceMode==4?textureGather(autoImage,uv,0):textureGather(inkImage,uv,3))')
+    code=code.replace('texelFetch(inkImage,q,0).a',
+        '(sourceMode==4?texelFetch(autoImage,q,0).r:texelFetch(inkImage,q,0).a)')
+    if detail:
+        code='\n    const float detailLevel=0.15625;\n    vec4 detailRecord(int indexId){\n        int width=textureSize(detailTable,0).x;\n        return texelFetch(detailTable,ivec2(indexId%width,indexId/width),0);\n    }\n    bool detailLink(ivec3 a,ivec3 b,vec2 middle){\n        if(a.x==b.x || a.y==b.x || a.z==b.x)return true;\n        // A bridge is an actual intervening edge in this same layer.\n        for(int k=1;k<=2;k++){\n            int id=a[k];\n            if(id>0 && (id==b.y || id==b.z)) {\n                vec2 d=detailRecord(id).zw-middle;\n                if(dot(d,d)<=4.0)return true;\n            }\n        }\n        return false;\n    }\n    bool detailProof(ivec2 points[25],int n){\n        ivec3 keys[12];\n        uint links[12];\n        int kinds=0;\n        vec3 low=vec3(1.e9),high=vec3(-1.e9);\n        for(int i=0;i<n;i++){\n            ivec2 pt=points[i];\n            int packedId=int(texelFetch(detailMap,pt,0).r);\n            int id=packedId>>8;\n            float observed=float(packedId&255)/255.;\n            if(id<=0 || observed<detailLevel)return false;\n            if(sourceMode>=2 && texelFetch(penImage,pt,0).a>0.)return false;\n            vec4 color=texelFetch(inkImage,pt,0);\n            if(color.a<detailLevel || color.a>observed+.003)return false;\n            // This is not a way to exempt a different overlapping brush.\n            if(abs(color.a-observed)>.003 &&\n               !((sourceMode==5 || sourceMode<0) && color.a==detailLevel))return false;\n            vec3 pigment=color.rgb/color.a;\n            low=min(low,pigment);high=max(high,pigment);\n            keys[i]=ivec3(id,ivec2(detailRecord(id).xy));\n            links[i]=1u<<uint(i);\n            bool fresh=true;\n            for(int j=0;j<i;j++){\n                if(keys[j].x==id)fresh=false;\n                ivec2 d=abs(points[j]-pt);\n                if(max(d.x,d.y)>1)continue;\n                if(!detailLink(keys[i],keys[j],.5*vec2(points[j]+pt+ivec2(1))))continue;\n                links[i]|=1u<<uint(j);\n                links[j]|=1u<<uint(i);\n            }\n            if(fresh)kinds++;\n        }\n        if(kinds<4 || any(greaterThan(high-low,vec3(.12))))return false;\n        uint fill=1u,allSites=(1u<<uint(n))-1u;\n        for(int stepId=1;stepId<n && fill!=allSites;stepId++){\n            uint old=fill;\n            for(int j=0;j<n;j++)if((links[j]&fill)!=0u)fill|=links[j];\n            if(fill==old)break;\n        }\n        return fill==allSites;\n    }\n'+code.replace('                if(best<=0.)return 0.;','                if(count>=8 && count<=12 && best<detailLevel && peak>=detailLevel &&\n                   max(hi.x-lo.x,hi.y-lo.y)>=5){\n                    if(detailProof(visited,count))return detailLevel;\n                }\n                if(best<=0.)return 0.;')
+    return _interrupted_support(code,False)
+
+
+def _island_shader(*,detail=False):
+    # Resolve automatic ink in its own layer. Use the actual connected
+    # footprint, not the number of neighbors or the length of a tessellation
+    # edge. Opacity is a continuous weight, never a bright-pixel exemption.
+    shader=_shader([('VEC2','position')],[('INT','sourceMode')],
+        'void main(){gl_Position=vec4(position,0.0,1.0);}',
+        _opening_kernel(detail=detail)+"""
+        void main(){
+            ivec2 p=ivec2(gl_FragCoord.xy);
+            vec4 ink=texelFetch(inkImage,p,0);
+            if(sourceMode==6){fragColor=vec4(ink.a,0.,0.,ink.a);return;}
+            vec4 pen=sourceMode>=2 ? texelFetch(penImage,p,0) : vec4(0.0);
+            if(sourceMode==7){
+                // G tracks automatic strokes which competed with a pen
+                // in this very brush. Other brushes are composited over.
+                fragColor=vec4(ink.a,pen.a>0.?ink.a:0.,0.,ink.a);
+                return;
+            }
+            if(sourceMode==2){
+                // Preserve same-brush competition before grouping channels.
+                // Ties belong to the pen, even with a far-away second brush.
+                fragColor=pen.a>=ink.a?pen:ink;return;
+            }
+            // Only automatic ink validates a channel stroke. A pen cannot
+            // bridge two gaps or validate a dot of another colour.
+            vec2 provenance=sourceMode==4 ? texelFetch(autoImage,p,0).rg : vec2(ink.a,0.);
+            float raw=provenance.r;
+            if(raw<=0. || (sourceMode!=4 && sourceMode!=5 && pen.a>=raw)){
+                fragColor=pen;return;
+            }
+            float a=supported(p,textureSize(inkImage,0),raw);
+            if(sourceMode==4){
+                if(a>=raw){fragColor=ink;return;}
+                if(a<=0.){fragColor=pen;return;}
+                if(ink.a==raw && pen.a<raw && (raw<1. || provenance.g==raw)){
+                    fragColor=a<=pen.a?pen:vec4(ink.rgb*(a/raw),a);
+                    return;
+                }
+                fragColor=mix(pen,ink,a/raw);
+                if(pen.a==0.)fragColor.a=a;
+                return;
+            }
+            if(sourceMode==5){
+                // This input is a complete ordered, premultiplied channel.
+                // Removing the automatic contribution must neither reorder
+                // opaque strokes nor desaturate the authored base.
+                if(a>=ink.a){fragColor=ink;return;}
+                if(a<=pen.a){fragColor=pen;return;}
+                fragColor=vec4(mix(pen.rgb,ink.rgb,(a-pen.a)/(ink.a-pen.a)),a);
+                return;
+            }
+            fragColor=pen.a>=a ? pen : vec4(ink.rgb*(a/ink.a),a);
+        }""",samplers=['inkImage','penImage','autoImage']+(['detailMap','detailTable'] if detail else []))
+    return shader,batch_for_shader(shader,'TRIS',{'position':
+        [(-1,-1),(1,-1),(1,1),(-1,1)]},indices=((0,1,2),(0,2,3)))
+
+
 class Renderer:
+    def _draw_batch(self, shader, layer, first, end):
+        self.stroke_quad.draw_instanced(shader, instance_count=end-first)
+
+    def _start_ink(self, selected, width, height):
+        pass
+
+    def _channel_ink(self, width, height):
+        return self.channel_color
+
+    def _blend_ink(self, layer, coverage, texture, width, height):
+        self._display_texture(texture,width,height)
     line_fields = ()
     coverage_profiles = PROFILES
     layer_coverage = staticmethod(coverage_options)
@@ -110,6 +484,7 @@ class Renderer:
         if self.compact_brush:
             constants.append(('INT','brushCompact'))
             brush_define='#define TOON_COMPACT_BRUSH\n'
+        if getattr(self,'live_strokes',False):brush_define+='#define TOON_VIEWPORT_JOINT\n'
         self.line_shader=self.build_line_shader(
             [('VEC2','corner')],
             constants,
@@ -158,7 +533,13 @@ class Renderer:
                 float t=l2>0.0?clamp(dot(samplePosition-a.xy,d)/l2,0.0,1.0):0.0;
                 vec2 center=mix(a.xy,b.xy,t);
                 vec2 alphaPosition=samplePosition;
-                if(brushEffectId>=0.0){vec4 original=brushPrimitive(20);alphaPosition=mix(original.xy,original.zw,t);}
+                if(brushEffectId>=0.0){
+                    #ifdef TOON_COMPACT_BRUSH
+                    if(brushCompact==2) alphaPosition=center;
+                    else
+                    #endif
+                    {vec4 original=brushPrimitive(20);alphaPosition=mix(original.xy,original.zw,t);}
+                }
                 float alpha=completeSourceAlpha(alphaPosition,mix(alphas.x,alphas.y,t));
                 if(max(widths.x,widths.y)<=0.0 || alpha<=0.0)discard;
                 // Coverage uses the linear-radius disk envelope. Alpha and
@@ -278,8 +659,15 @@ class Renderer:
 
     @staticmethod
     def _alpha_texture(rows):
-        width=2048;height=max(1,(len(rows)+width-1)//width)
-        values=np.zeros((height*width,4),np.float32);values[:len(rows)]=rows
+        # All lookup shaders address rows via textureSize(). Tiny fallback
+        # tables and solid brush maps need only their actual texel count.
+        width=min(2048,max(1,len(rows)));height=max(1,(len(rows)+width-1)//width)
+        if len(rows)==height*width and rows.dtype==np.float32 and rows.flags.c_contiguous:
+            values=rows
+        else:
+            values=np.empty((height*width,4),np.float32)
+            values[:len(rows)]=rows
+            values[len(rows):]=0
         texture=gpu.types.GPUTexture((width,height),format='RGBA32F',
             data=gpu.types.Buffer('FLOAT',(height,width,4),values.reshape(height,width,4)))
         texture.filter_mode(False)
@@ -332,6 +720,13 @@ class Renderer:
     def resize(self,width,height,*,high_precision=False):
         color_format='RGBA32F' if high_precision else 'RGBA16F'
         if (width,height,color_format)==(self.width,self.height,self.color_format):return
+        # resize may yield before the next prepare_line_layers. An aborted
+        # resize must not leave a framebuffer pointing at another generation.
+        if getattr(self,'live_strokes',False):
+            self._detail_fb=self._detail_pen_fb=None
+            self._detail_stamp=self._detail_map=self._detail_table=None
+            self.pen_stamp=None
+            self._detail_enabled=False
         self.line_fb=self.layer_fb=None
         self.color=gpu.types.GPUTexture((width,height),format=color_format)
         self.layer_color=gpu.types.GPUTexture((width,height),format=color_format)
@@ -441,7 +836,11 @@ class Renderer:
                 flags=np.asarray(layer['preclassified'])
                 if flags.shape!=(len(layer['projected']),) or flags.dtype!=np.bool_:
                     raise ValueError('Object preclassification must be a primitive-length boolean array')
-        alpha_refs,alpha_knots,alpha_ids,self.alpha_report=yield from source_alpha.pack_steps(layers)
+        prepared = isinstance(layers, _LiveLayers) and getattr(self,'live_strokes',False)
+        if prepared:
+            alpha_refs,alpha_knots,alpha_ids,self.alpha_report=layers.alpha
+        else:
+            alpha_refs,alpha_knots,alpha_ids,self.alpha_report=yield from source_alpha.pack_steps(layers,live=getattr(self,"live_strokes",False))
         alpha_by_layer={id(layer):ids for layer,ids in zip(layers,alpha_ids)}
         self.alpha_references_texture=self._alpha_texture(alpha_refs)
         self.alpha_knots_texture=self._alpha_texture(alpha_knots)
@@ -453,6 +852,10 @@ class Renderer:
         with _gpu_state(width,height):
             with self.line_fb.bind():
                 gpu.state.viewport_set(0,0,width,height);self.line_fb.clear(color=(0,0,0,0))
+        # One table per Line, shared by its brush layers. Retain only the
+        # last table and only for this generator (no cross-context GPU cache).
+        last_policy = function_texture = None
+        neutral_policy = np.zeros((1,4),np.float32)
         line_ids=list(dict.fromkeys(layer.get('line_id') for layer,_ in checked))
         for line_id,channel in ((line_id,ch) for line_id in line_ids for ch in ('HIDDEN','VISIBLE','BOTH')):
             selected=[(layer,options) for layer,options in checked if layer['visibility']==channel and layer.get('line_id')==line_id]
@@ -460,17 +863,25 @@ class Renderer:
             sigmas={options['post_filter_sigma'] for layer,options in selected}
             if len(sigmas)!=1:raise ValueError('Conflicting post-filter sigma within visibility channel')
             with _gpu_state(width,height):
+                self._start_ink(selected,width,height)
                 with self.channel_fb.bind():
                     gpu.state.viewport_set(0,0,width,height);self.channel_fb.clear(color=(0,0,0,0))
             for layer,coverage in selected:
                 if not len(layer['projected']):continue
                 if self.compact_brush:
-                    effect_records,effect_pixels,compact_layer=brush_engine.pack_for_raster(layer)
+                    effect=layers.effects.get(id(layer)) if prepared else None
+                    effect_records,effect_pixels,compact_layer=effect or brush_engine.pack_for_raster(
+                        layer, constant_view=getattr(self,'live_strokes',False))
                 else:
                     effect_records,effect_pixels=brush_engine.pack(layer)
                 effect_records_texture=self._alpha_texture(effect_records)
                 effect_pixels_texture=self._alpha_texture(effect_pixels)
-                function_texture=self._alpha_texture(layer.get('line_function_table',np.zeros((1,4),np.float32)))
+                policy = layer.get('line_function_table', neutral_policy)
+                if policy is not last_policy:
+                    texels = (line_functions.live_texels(policy) if getattr(self,'live_strokes',False)
+                              else policy)
+                    function_texture = self._alpha_texture(texels)
+                    last_policy = policy
                 p=layer['projected']
                 samples=coverage['samples_per_axis'];resolved=self.layer_color
                 # Reuse up to 32 MiB within one layer. Larger layers stream
@@ -495,7 +906,7 @@ class Renderer:
                         yield dict(stage='gpu-batch',primitives=end-first,primitives_done=end,
                                    primitives_total=len(p),channel=channel)
                         with _gpu_state(width,height):
-                          with self.layer_fb.bind():
+                          with (getattr(self,"_detail_fb",None) or self.layer_fb).bind():
                             gpu.state.viewport_set(0,0,width,height)
                             gpu.state.depth_mask_set(True);gpu.state.depth_test_set('LESS_EQUAL')
                             gpu.state.blend_set('NONE')
@@ -514,7 +925,7 @@ class Renderer:
                             shader.uniform_sampler('bvhNodes',self.bvh_nodes)
                             shader.uniform_sampler('linePrimitives',records)
                             self.bind_line_samplers(shader)
-                            self.stroke_quad.draw_instanced(shader, instance_count=end-first)
+                            self._draw_batch(shader, layer, first, end)
                         records=None
                     with _gpu_state(width,height):
                         if samples>1:resolved=self._resolve_sample(index,samples)
@@ -524,10 +935,10 @@ class Renderer:
                     with self.channel_fb.bind():
                         gpu.state.viewport_set(0,0,width,height)
                         gpu.state.depth_mask_set(False);gpu.state.depth_test_set('NONE')
-                        gpu.state.blend_set('ALPHA_PREMULT');self._display_texture(resolved,width,height)
+                        gpu.state.blend_set('ALPHA_PREMULT');self._blend_ink(layer,coverage,resolved,width,height)
                 yield dict(stage='gpu-layer',channel=channel)
             with _gpu_state(width,height):
-                filtered=self._filter(self.channel_color,next(iter(sigmas)))
+                filtered=self._filter(self._channel_ink(width,height),next(iter(sigmas)))
                 with self.line_fb.bind():
                     gpu.state.viewport_set(0,0,width,height)
                     gpu.state.depth_mask_set(False);gpu.state.depth_test_set('NONE')

@@ -56,11 +56,61 @@ def distinct_names(values, cache):
     return names
 
 
+
+from contextvars import ContextVar as _ScopeAI
+_current_ai=_ScopeAI('material_runs_ai',default=None)
+
+def _key_ai(values):
+    if (type(values) is not np.ndarray or values.ndim!=1 or values.dtype.kind!='U'
+            or values.dtype.metadata or not values.dtype.isnative or not values.flags.c_contiguous
+            or values.flags.writeable or not 1024<=len(values)<=262144
+            or not 0<values.nbytes<=16*1024**2 or values.strides!=(values.itemsize,)):
+        return None
+    base=values
+    while type(base) is np.ndarray:
+        base=base.base
+    if type(base) is not bytes or len(base)!=values.nbytes:return None
+    return (id(base),len(values),values.dtype.str),base
+
+def _borrow_ai(values):
+    state=_current_ai.get()
+    if state is None or _key_ai(values) is None:return None
+    state[1]+=values.nbytes
+    return values.view()
+
+def _runs_ai(values):
+    state=_current_ai.get()
+    if state is None:return None
+    captured=_key_ai(values)
+    if captured is None:return None
+    key,base=captured
+    row=state[0].get(key)
+    if row is not None and row[0] is base:
+        state[3]+=1
+
+        return row[1]
+    starts=np.r_[0,np.flatnonzero(values[1:]!=values[:-1])+1]
+    if len(state[0])<16 and state[4]+len(base)+starts.nbytes<=24*1024**2:
+        starts.flags.writeable=False
+        state[0][key]=(base,starts)
+        state[2]+=1
+        state[4]+=len(base)+starts.nbytes
+    return starts
+
 def membership(values, targets):
     if unicode_column(values) and type(targets) in (list, tuple) and not targets:
         return np.zeros(len(values), dtype=bool)
     if uniform(values):
         return np.full(len(values), values[0] in targets, dtype=bool)
+    # Visible faces arrive predominantly in long runs of the same
+    # material key. Test each run once, with NumPy's normal string
+    # semantics. Never memoize a mutable phase or selector column.
+    if (unicode_column(values) and len(values)>=512 and type(targets) in (list,tuple)
+            and all(type(t) is str for t in targets)):
+        starts=_runs_ai(values)
+        if starts is None:starts=np.r_[0,np.flatnonzero(values[:-1]!=values[1:])+1]
+        if len(starts)*4<len(values):
+            return np.repeat(np.isin(values[starts],targets),np.diff(np.r_[starts,len(values)]))
     return np.isin(values, targets)
 
 

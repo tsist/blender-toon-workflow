@@ -173,7 +173,8 @@ def main(request_path):
                         callback_count+=1
                         if callback_count!=1:raise ValueError('Repeated requested view-layer render callback')
                         progress('CAPTURING')
-                        geometry=render_geometry.capture(depsgraph, connectivity_cache=connectivity_cache)
+                        from toon_workflow.toon_viewport_preview._native_runtime.capture_job.authority_validation.one_shot import camera_capture
+                        geometry=camera_capture(render_geometry.capture, depsgraph, connectivity_cache)
                         frame=camera.capture_render(depsgraph.scene_eval,depsgraph,camera=self.camera_override)
                         if sequence_frames is not None and (frame['metadata']['frame'] != sequence_frame
                                 or frame['metadata']['frame_subframe'] != 0.0):
@@ -190,7 +191,10 @@ def main(request_path):
                                 depth=any(e['type']=='DEPTH' for e in element_config['elements']))
                         if plan is not None:
                             chain_inputs=addon._chain_inputs(scene,plan)
-                            if (os.environ.get('TOON_AUDIT_PUBLIC_FRAME_OWNER') == '1'
+                            if (# The isolated Line worker already owns a native request ticket.
+                                    # Keep strict camera projection. Only detached geometry enters
+                                    # the background classifier. No viewport state is reused.
+                                    os.environ.get('TOON_AUDIT_PUBLIC_FRAME_OWNER', '1') == '1'
                                     and chain_inputs is not None and geometry.evaluation == 'RENDER'):
                                 from toon_workflow.toon_viewport_preview import public_frame_job
 
@@ -268,7 +272,7 @@ def main(request_path):
                         from toon_workflow.toon_viewport_preview import output_scope
                         pixels=output_scope.render_background(scene,layer.name,raw_line)
                         if element_config is None:
-                            result=save_image_new(destination/('pixels'+extension),pixels,pixel_aspect=frame['metadata']['pixel_aspect'])
+                            result=save_image_new(destination/('pixels'+extension),pixels,pixel_aspect=frame['metadata']['pixel_aspect'], _camera=True)
                         else:
                             # extract_pixels and the optional background produce owned
                             # CPU arrays. The element writer only reads this frame.

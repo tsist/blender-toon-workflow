@@ -179,6 +179,47 @@ def _mount(stack, addon):
                   else sha256(member.read_bytes()).hexdigest())
         if actual != expected:
             raise RuntimeError(f'The registered native candidate member changed: {name}')
+
+    # The package was verified and is held against modification for the
+    # whole registration. This path is local to the preview subpackage.
+    # Standard zipimport verifies PEP 552 hashes. No work is imported early.
+    if guarded is not None:
+        import sys,importlib.util
+        if (sys.implementation.name=='cpython' and sys.version_info[:2]==(3,13)
+                and not sys.flags.optimize and importlib.util.MAGIC_NUMBER.hex()=='f30d0d0a'):
+            local=sys.modules[__package__].__path__
+            location=str(here/'_motion_60fca2e660f28bde.zip')
+            if guarded.get('toon_viewport_preview/_motion_60fca2e660f28bde.zip')!='60fca2e660f28bdea66cdcfb1d94aa092929e97efe21326837bf705abf94c739':
+                raise RuntimeError('Invalid embedded motion library')
+            package=sys.modules[__package__]
+            stamp=guarded['bundle.json']
+            if getattr(package,'_toon_checked_generation',stamp)!=stamp:
+                raise RuntimeError('描边包已更新，请在重新启动 Blender 后启用新版')
+            # A loaded child may still belong to a previous zip after addon reload.
+            # Do not evict objects retained by Blender or another handler.
+            for child in ('motion_preview', 'motion_marks', 'motion_contact', 'motion_occlusion', 'motion_mask', 'motion_distance', '_support.paint_editor_state', '_support.relative_size', 'wire_brush_import', 'dependencies', 'paint_revision', 'paint_preparation'):
+                absolute=__package__+'.'+child
+                if absolute not in sys.modules:continue
+                loaded=sys.modules[absolute]
+                loader=getattr(loaded,'__loader__',None)
+                source=getattr(loader,'archive',None)
+                spec=getattr(loaded,'__spec__',None)
+                origin=getattr(spec,'origin',None)
+                member=Path(location).joinpath(*child.split('.')).with_suffix('.pyc')
+                if (not source or Path(source)!=Path(location) or not origin
+                        or Path(origin)!=member or getattr(spec,'loader',None) is not loader
+                        or getattr(spec,'name',None)!=absolute):
+                    raise RuntimeError('描边模块版本不一致，请在重新启动 Blender 后启用新版')
+            package._toon_checked_generation=stamp
+            if location not in local:
+                local.insert(0,location)
+                def detach():
+                    if location in local:local.remove(location)
+                    # Namespace subpackages have their own path importers.
+                    for key in (location, str(Path(location)/'_support'),
+                                location+'/_support'):
+                        sys.path_importer_cache.pop(key,None)
+                stack.callback(detach)
     stack.enter_context(_environment(profile['flags']))
     from ._native_runtime.viewport import viewport_core_hook
     pencil_prefix = addon.__package__

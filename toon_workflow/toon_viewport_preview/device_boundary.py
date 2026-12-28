@@ -161,7 +161,7 @@ def collect_domains(build, boundary, payload, meshes, pose, checkpoint, *, local
     metadata = build(meshes=meshes, frame=payload['frame'], plan=payload['plan'], settings=payload['settings'],
           capture_id=capture_id, actual_registry=payload['actual_registry'], weld_requests=payload['weld_requests'],
           enabled_actuals={key for key, row in controls.items() if row['boundary_enabled']},
-          projection_profile='positive_w_unclipped', _captured_rows=pose, _collect_device=collect)
+          projection_profile=('viewport_chain' if payload.get('viewport_chain_metric') else 'positive_w_unclipped'), _captured_rows=pose, _collect_device=collect)
     weld_requests = metadata['weld']['requests']
     request_groups = [request['group_id'] for request in weld_requests]
     if any(request['requested'] for request in weld_requests) or len(request_groups) != len(set(request_groups)):

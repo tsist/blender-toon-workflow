@@ -64,7 +64,10 @@ def _prepared(mesh, index, *, topology=None, world_face_normals=None, outline_gr
         _need(bool(np.all((loop_edge>=0)&(loop_edge<original))), 'Object loop edge outside original prefix')
         if len(loop):
             other = loop[following]
-            boundary = edges[loop_edge]
+            if edges.flags.c_contiguous and len(loop)>=4096 and loop_edge.dtype in (np.int32,np.int64):
+                boundary=np.take(edges,loop_edge,axis=0,mode='clip')
+            else:
+                boundary=edges[loop_edge]
             a, b = boundary.T
             matches = ((a == loop) & (b == other)) | ((b == loop) & (a == other))
             _need(bool(matches.all()), 'Object loop edge ownership differs')
@@ -79,7 +82,14 @@ def _prepared(mesh, index, *, topology=None, world_face_normals=None, outline_gr
         loop_edge=np.asarray([lookup[k] for k in keys],np.int64)
     if topology is None:
         topology=_triangle_topology(vertices,triangles,connectivity=triangle_connectivity)
-    delta=vertices[edges[:original,1]]-vertices[edges[:original,0]]
+    if (len(edges)>=4096 and vertices.flags.c_contiguous and vertices.dtype in (np.float32,np.float64)
+            and edges.dtype in (np.int32,np.int64)):
+        delta=np.take(vertices,edges[:original,1],axis=0,mode='clip')
+        delta-=np.take(vertices,edges[:original,0],axis=0,mode='clip')
+        zero=(delta[:,0]==0)&(delta[:,1]==0)&(delta[:,2]==0)
+    else:
+        delta=vertices[edges[:original,1]]-vertices[edges[:original,0]]
+        zero=np.all(delta==0,axis=1)
     # All positions/normals are already captured in world space. No invented
     # authored corner normals or reconstructed raw Blender attributes are used.
     arrays=dict(co=vertices,edges=edges[:original],triangles=triangles,triangle_polygon=mapping,
@@ -90,7 +100,7 @@ def _prepared(mesh, index, *, topology=None, world_face_normals=None, outline_gr
                 _object_owned_geometry=True,
                 material_culling=[False]*max(1,int(materials.max(initial=0))+1),
                 _triangle_topology=topology,_geometry_diagnostics=dict(
-                    zero_length_edge_ids=np.flatnonzero(np.all(delta==0,axis=1)).tolist(),
+                    zero_length_edge_ids=np.flatnonzero(zero).tolist(),
                     zero_normal_face_ids=np.flatnonzero(np.linalg.norm(normals,axis=1)==0).tolist(),
                     negative_transform_determinant=False))
     if outline_group is not None:
@@ -383,7 +393,77 @@ def _indexed_occluder(vertices, triangles, mvp, w_scale, near, far, checkpoint, 
     return projected, triangles[source], source
 
 
-def _perspective_index_objects(meshes,prepared,parameters,w_scale,mvp,checkpoint=None,*,indexed=False,clips=None):
+
+def _verified_fans(vertices, triangles, depth, near, far, mvp, scale, checkpoint, published):
+    # A published frame has passed native bounds and incidence validation.
+    # Require the original 3x4 arithmetic on this exact input, including -0.
+    if published is None or len(triangles) < 2048 or len(vertices) > 3*len(triangles):
+        return None
+    projected, repeats = published
+    if (not len(vertices) or not 0 < near < far or mvp.shape != (4,4)
+            or mvp.dtype != np.float64 or not mvp.flags.c_contiguous
+            or projected.shape != vertices.shape or projected.dtype != np.float64
+            or not projected.flags.c_contiguous or repeats.shape != (len(triangles),)
+            or repeats.dtype != np.bool_):
+        return None
+    for first in range(0,len(vertices),32766):
+        if checkpoint is not None:checkpoint()
+        points=vertices[first:first+32766]
+        n=len(points)
+        block=np.ones((((n+2)//3)*3,4),np.float64)
+        block[:n,:3]=points
+        clip=(block.reshape(-1,3,4)@mvp.T).reshape(-1,4)[:n]
+        w=clip[:,3]
+        inside=(depth[first:first+n]>=near)&(depth[first:first+n]<=far)
+        if not np.isfinite(clip).all() or np.any(inside & (w<=0)):
+            return None
+        # Ignore placeholders behind the eye and vertices outside either plane.
+        if not inside.all():
+            clip=clip[inside]
+            w=clip[:,3]
+            expected=projected[first:first+n][inside]
+        else:
+            expected=projected[first:first+n]
+        check=np.column_stack((clip[:,:2]/w[:,None],scale/w-2.))
+        if not np.array_equal(check.view(np.uint64), expected.view(np.uint64)):
+            return None
+    positions=[]
+    sources=[]
+    for first in range(0,len(triangles),32768):
+        if checkpoint is not None:checkpoint()
+        rows=triangles[first:first+32768]
+        depths=depth[rows]
+        below=depths<near
+        above=depths>far
+        regular=~((below|above).any(axis=1)|repeats[first:first+len(rows)])
+        if regular.all():
+            positions.append(projected[rows].reshape(-1,3))
+            sources.append(np.arange(first,first+len(rows),dtype=np.int64))
+            continue
+        # Let the exact original routine handle every crossing and duplicate.
+        # Reinsert its fans at the same source row, never sorted by depth.
+        special=np.flatnonzero(~(regular|below.all(axis=1)|above.all(axis=1)))
+        if not len(special):
+            kept=np.flatnonzero(regular)
+            positions.append(projected[rows[kept]].reshape(-1,3))
+            sources.append(first+kept)
+            continue
+        if len(special)>4096:
+            part,source=_perspective_triangle_fans(vertices,rows,depth,near,far,mvp,scale,checkpoint)
+        else:
+            extra,ids=_perspective_triangle_fans(vertices,rows[special],depth,near,far,mvp,scale,checkpoint)
+            counts=regular.astype(np.int64)
+            counts[special]=np.bincount(ids,minlength=len(special))
+            source=np.repeat(np.arange(len(rows)),counts)
+            fans=projected[rows[source]]
+            fans[~regular[source]]=extra.reshape(-1,3,3)
+            part=fans.reshape(-1,3)
+        positions.append(part)
+        sources.append(first+source)
+    return np.concatenate(positions), np.concatenate(sources)
+
+
+def _perspective_index_objects(meshes,prepared,parameters,w_scale,mvp,checkpoint=None,*,indexed=False,clips=None,_published=None):
     """Build near/far-clipped occluder geometry with original support identities."""
     index_objects=[]
     for index,(prepared_object,mesh) in enumerate(zip(prepared,meshes)):
@@ -412,8 +492,10 @@ def _perspective_index_objects(meshes,prepared,parameters,w_scale,mvp,checkpoint
                 row['outline_group'] = prepared_object['outline_group']
             index_objects.append(row)
             continue
-        clipped_positions,clipped_source_triangles=_perspective_triangle_fans(
-            vertices,triangles,w,float(parameters['w_near']),float(parameters['w_far']),mvp,w_scale,checkpoint)
+        verified=(_verified_fans(vertices,triangles,w,near,far,mvp,w_scale,checkpoint,_published)
+                  if indexed and clips is not None and len(meshes)==1 and _published is not None else None)
+        clipped_positions,clipped_source_triangles=(verified if verified is not None else
+            _perspective_triangle_fans(vertices,triangles,w,near,far,mvp,w_scale,checkpoint))
         clipped_triangles=np.arange(len(vertices),len(vertices)+len(clipped_positions),dtype=np.int64).reshape(-1,3)
         world_vertices=np.concatenate((np.asarray(prepared_object['world_vertices']),
                                        clipped_positions))
@@ -426,6 +508,12 @@ def _perspective_index_objects(meshes,prepared,parameters,w_scale,mvp,checkpoint
                  material_culling=[False],
                  index_support_vertices=triangles[clipped_source_triangles],
                  index_source_triangles=clipped_source_triangles)
+        # The viewport's packed fans use consecutive, already allocated
+        # vertex IDs. Keep the original triangle supports for self-occlusion.
+        if indexed:
+            from ._object_core.analytic_visibility import _live_projection
+            if _live_projection.get():
+                row['_live_fan_base'] = len(vertices)
         if prepared_object.get('outline_group') is not None:
             row['outline_group']=prepared_object['outline_group']
         index_objects.append(row)
@@ -572,7 +660,7 @@ def _perspective_source_span(a,b,u0,u1,w0,w1):
 
 
 def _prepare_classification(meshes,view,mvp,width,height,perspective,merge_domains,merge_outline,
-                            margin_px,*,checkpoint=None,parent_owner=None):
+                            margin_px,*,checkpoint=None,parent_owner=None,index_ready=None):
     """Return production source records and visibility inputs from one detached view."""
     _need(type(perspective) is bool,'Object perspective must be boolean')
     _need(type(merge_outline) is bool,'merge_outline must be boolean')
@@ -603,16 +691,22 @@ def _prepare_classification(meshes,view,mvp,width,height,perspective,merge_domai
                 checkpoint()
             row = batch.get(mesh, i) if batch is not None else None
             if row is None:
+                # Use the same bounded, content-checked topology provider
+                # as perspective when capture-time preparation is unavailable.
+                # Winding, visibility and the full mesh checks are still current.
                 row = _prepared(mesh, i, outline_group=prepared_groups[i],
-                                topology=parent_rows[i][0] if parent_rows is not None else None)
+                                topology=parent_rows[i][0] if parent_rows is not None else None,
+                                triangle_connectivity=_triangle_edge_topology)
             elif prepared_groups[i] is not None:
                 row = dict(row, outline_group=prepared_groups[i])
             prepared.append(row)
     camera['margin_px']=float(margin_px)
     camera['projected_tangent_policy']='nonblocking'
-    _camera_parameters(camera)  # Preserve camera validation before captured identity checks.
+    cp=_camera_parameters(camera)  # Validate before captured identity checks.
     domain_indices={obj['id']:i for i,obj in enumerate(prepared)}
     _need(len(domain_indices)==len(prepared),'Duplicate Object instance identity in captured geometry')
+    if index_ready is not None and index_objects is not None:
+        index_ready(index_objects,cp,float(margin_px),merge)
     sources,source_report,parent_masks=classify_project(
         prepared,camera,include_open=True,checkpoint=checkpoint,_compact_sources=True,
         _captured_edges=[np.asarray(mesh['edges']) for mesh in meshes],_parent_rows=parent_rows)

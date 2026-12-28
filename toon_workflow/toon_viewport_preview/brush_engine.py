@@ -19,7 +19,8 @@ _CONSTANT_STROKE_FIELDS=tuple(key for key in _DEFAULT_STROKE if key not in (
     'distortion_cycles','distortion_cycles_random','distortion_amount','distortion_random',
     'distortion_phase','distortion_phase_random'))
 PRIMITIVE_KEYS=('projected','world','supports','widths','alphas','alpha_source_ids','preclassified',
-    'source_indices','source_mesh_indices','source_kinds','category_bits','brush_phase','rgb_endpoints','line_function_policy')
+    'source_indices','source_mesh_indices','source_kinds','category_bits','brush_phase','rgb_endpoints','line_function_policy',
+    '_toon_interval_clip','_toon_interval_bounds')
 
 def _random(identity,seed,label):
     digest=hashlib.blake2b((str(seed)+'|'+identity+'|'+label).encode('utf8'),digest_size=8).digest()
@@ -149,7 +150,9 @@ def apply_layers(geometry,plan,layers,view,width,height,scale=1.,projection=None
     for layer in layers:
         if checkpoint is not None:checkpoint()
         actual=layer.get('actual_brush');row=rows.get(actual)
-        if row is None or E.neutral(row):output.append(layer);continue
+        checked = getattr(geometry,'_live_brush_rules',{}).get(actual)
+        if row is None or (checked[1] if checked is not None and checked[0] is row else E.neutral(row)):
+            output.append(layer);continue
         styled,report=_apply(geometry,layer,row,view,width,height,scale,projection=projection,checkpoint=checkpoint,
                              compact_reduction=compact_reduction)
         output.append(styled);reports.append(dict(actual=actual,**report))
@@ -467,18 +470,29 @@ def _apply(geometry,layer,row,view,width,height,scale,projection=None,*,checkpoi
         result[key]=np.asarray(values,np.float32).reshape((-1,2,3 if key in ('projected','world') else 1)) if key in ('projected','world') else np.asarray(values,np.float32).reshape((-1,2))
     return _finish_layer(result,row,np.asarray(records,np.float32).reshape((-1,STRIDE,4)),count)
 
+def _constant_records(projected, records):
+    if projected.dtype!=np.float32 or projected.shape!=(len(records),2,3):
+        return False
+    if not np.all(records[:,1,:2]==np.float32(1.)):
+        return False
+    # Compare the bits, including the sign of zero. The shape and map
+    # requirements of _reduction_only remain mandatory at the caller.
+    return np.array_equal(records[:,2,:].view(np.uint32).reshape(-1,2,2),
+                          projected[:,:,:2].view(np.uint32))
+
+
 def pack(layer):
     """Pack the original 21-row raster record for existing callers."""
     records,pixels,_compact=_pack(layer,allow_compact=False)
     return records,pixels
 
 
-def pack_for_raster(layer):
+def pack_for_raster(layer,*,constant_view=False):
     """Pack the layout understood by the current Blender line shader."""
-    return _pack(layer,allow_compact=True)
+    return _pack(layer,allow_compact=True,constant_view=constant_view)
 
 
-def _pack(layer,*,allow_compact):
+def _pack(layer,*,allow_compact,constant_view=False):
     row=layer.get('brush_effect_author')
     if row is None:return np.zeros((1,4),np.float32),np.ones((1,4),np.float32),False
     records=layer['brush_effect_rows']
@@ -504,6 +518,10 @@ def _pack(layer,*,allow_compact):
     if compact:
         # First map's two spare header texels hold layer-wide brush constants.
         header[4],header[5]=_reduction_constants(row)
+        if constant_view and _constant_records(layer['projected'],records):
+            # No brush maps use the phase, alpha reduction is unity and
+            # the original stroke coincides exactly with the raster row.
+            return header,np.ones((1,4),np.float32),2
     return np.concatenate((header,records.reshape(-1,4))),np.concatenate(pixels),compact
 
 def preview_fixture(points,author,*,width=256,height=128,line_width=12.,color=(.15,.15,.15)):

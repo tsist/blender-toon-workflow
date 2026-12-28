@@ -14,7 +14,143 @@ from ._mesh_topology import build_topology, smoothing_flags
 _GRAZING_TOLERANCE = 4 * np.finfo(np.float32).eps
 
 
+# Only the current Blender owner's evaluated viewport collections are eligible.
+# No RNA pointer crosses a yield, worker boundary or subsequent depsgraph update.
+from contextvars import ContextVar
+from threading import current_thread, main_thread
+import ctypes
+import os
+import struct
+
+
+_live_columns = ContextVar('toon_live_columns', default=False)
+# Public RNA element pointers in the pinned 02f0899d78e3 Windows build.
+# Property names that require computed getters must never use this path.
+_PACKED = frozenset({
+    ('MeshLoopTriangle','loops',3,'<i4'), ('MeshEdge','vertices',2,'<i4'),
+    ('IntAttributeValue','value',1,'<i4'), ('MeshPolygon','loop_start',1,'<i4'),
+    ('MeshVertex','co',3,'<f4'), ('ReadOnlyInteger','value',1,'<i4'),
+    ('FloatColorAttributeValue','color',4,'<f4'),
+})
+_layouts = {}
+_pack_probes = {
+    (width, kind): struct.Struct('=' + str(width*4) + ('i' if kind=='<i4' else 'f')).pack
+    for _, _, width, kind in _PACKED if kind in {'<i4','<f4'}
+}
+_packed_policy = os.environ.get('TOON_VIEWPORT_PACKED_COLUMNS','1')
+
+
+_compare_bytes=None
+
+
+def _unchanged(addr, saved, length):
+    """Compare only a verified, live owner-thread column. Never retain addr."""
+    global _compare_bytes
+    if not isinstance(saved,bytes) or len(saved)!=length:return False
+    if _compare_bytes is None:
+        try:
+            # System32 only. PyDLL keeps the interpreter lock while reading
+            # the source. No address or view of host storage leaves the call.
+            compare=ctypes.PyDLL('ucrtbase.dll',winmode=0x800).memcmp
+            compare.argtypes=(ctypes.c_void_p,ctypes.c_char_p,ctypes.c_size_t)
+            compare.restype=ctypes.c_int
+            _compare_bytes=compare
+        except (AttributeError,OSError,TypeError):
+            _compare_bytes=False
+    return _compare_bytes is not False and _compare_bytes(addr,saved,length)==0
+
+
+def _packed_copy(collection, name, width, dtype, *, raw=False, previous=None):
+    """Copy known contiguous primitive columns into independently owned arrays.
+
+    Confirm the exact host, type, byte stride and current RNA endpoints on
+    each call, plus a full byte-for-byte RNA witness on first use of each
+    layout. A mismatch disables only that layout. No Blender memory is written.
+    """
+    if (current_thread() is not main_thread() or sys.platform != 'win32'
+            or _packed_policy not in {'1','witness'} or os.environ.get('TOON_VIEWPORT_MESH_ACCESS')=='0'
+            or type(collection).__name__ != 'bpy_prop_collection'):
+        return None
+    count = len(collection)
+    if count < 384 or count > 2**25:
+        return None
+    bpy = sys.modules.get('bpy')
+    if bpy is None or bpy.app.build_hash != b'02f0899d78e3' or bpy.app.background:
+        return None
+    try:
+        first = collection[0]
+        kind = type(first).__name__
+        key = (kind,name,width,np.dtype(dtype).str)
+        if (key not in _PACKED or _layouts.get(key) is False
+                or type(first) is not getattr(bpy.types, kind, None)):
+            return None
+        owner = first.id_data
+        if not isinstance(owner,bpy.types.Mesh) or owner.is_editmode:
+            return None
+        stride = width * 4
+        addr = first.as_pointer()
+        if not addr or addr % 4:
+            return None
+        # Keep the four RNA wrappers only during this call. Verify their
+        # ownership, stride, exact property bits and the live head again
+        # after the getters, without constructing two tiny NumPy arrays.
+        middle, length = (count//2)*stride, count*stride
+        second, mid, last = collection[1], collection[count//2], collection[count-1]
+        pack = _pack_probes.get((width, key[3]))
+        if pack is None:return None
+        if width == 1:
+            expected = pack(getattr(first,name), getattr(second,name), getattr(mid,name), getattr(last,name))
+        else:
+            expected = pack(*getattr(first,name), *getattr(second,name), *getattr(mid,name), *getattr(last,name))
+        if (len(collection)!=count or first.id_data!=owner or second.id_data!=owner
+                or mid.id_data!=owner or last.id_data!=owner
+                or first.as_pointer()!=addr or second.as_pointer()!=addr+stride
+                or mid.as_pointer()!=addr+middle or last.as_pointer()!=addr+length-stride
+                or collection[0].as_pointer()!=addr):
+            return None
+        # Synchronous owner-thread copy. The addresses stay local to this call.
+        if (raw and previous is not None and _layouts.get(key) and _packed_policy=='1'
+                and _unchanged(addr,previous,count*stride)):
+            owned = previous
+        else:
+            owned = ctypes.string_at(addr, count*stride)
+        if owned[:2*stride]+owned[middle:middle+stride]+owned[-stride:] != expected:
+            _layouts[key] = False
+            return None
+        shape=(count,width) if width>1 else (count,)
+        if key not in _layouts or _packed_policy == 'witness':
+            ref = np.empty(shape,dtype=dtype)
+            collection.foreach_get(name,ref.ravel())
+            _layouts[key] = np.array_equal(np.frombuffer(owned,np.uint32),ref.ravel().view(np.uint32))
+            return ref.tobytes() if raw else ref
+        # The stamp can use the immutable snapshot itself. Other callers
+        # may change their local columns and must receive writable arrays.
+        return owned if raw else np.frombuffer(owned,dtype=dtype).reshape(shape).copy()
+    except (AttributeError,ReferenceError,IndexError,TypeError,ValueError,OverflowError,OSError,struct.error):
+        return None
+
+
+def _viewport_arrays(source):
+    """Enter only while the owner advances a real viewport capture."""
+    try:
+        while True:
+            token = _live_columns.set(True)
+            try:
+                progress = next(source)
+            except StopIteration as result:
+                return result.value
+            finally:
+                _live_columns.reset(token)
+            yield progress
+    finally:
+        source.close()
+
+
 def _array(collection, name, width, dtype):
+    if _live_columns.get():
+        copied = _packed_copy(collection, name, width, dtype)
+        if copied is not None:
+            return copied
     value = np.empty(len(collection) * width, dtype=dtype)
     collection.foreach_get(name, value)
     return value.reshape((-1, width)) if width > 1 else value
@@ -60,6 +196,20 @@ def _uv_array(mesh, layer, native):
         if values is not None and len(values) == len(mesh.loops):
             return _array(values, 'vector', 2, np.float32)
     return _array(layer.data, 'uv', 2, np.float32)
+
+
+def standalone_sharp(sharp, selected_edges):
+    """Preserve individually marked sharp edges, including very short ones.
+
+    A run of generated smoothing edges still has to survive clipping and
+    subpixel filtering as a connected stroke. Freestyle marks bypass that
+    rule entirely. No assumption about an edge or vertex index is made.
+    """
+    result=np.zeros_like(sharp)
+    if len(selected_edges):
+        _,inverse,counts=np.unique(selected_edges.ravel(),return_inverse=True,return_counts=True)
+        result[sharp]=(counts[inverse].reshape(-1,2)==1).all(axis=1)
+    return result
 
 
 class Mesh:
@@ -165,6 +315,7 @@ class Mesh:
             self.uv_layers=[dict(name=layer.name,uv=_uv_array(mesh, layer, native)) for layer in mesh.uv_layers]
             sharp=_scalar_array(mesh, mesh.edges, 'use_edge_sharp', np.bool_, native)
             smooth=_scalar_array(mesh, mesh.polygons, 'use_smooth', np.bool_, native)
+            self.explicit_sharp = standalone_sharp(sharp,self.edges[:real_edge_count][sharp])
             self.smoothing = smoothing_flags(sharp, smooth, loop_edges, loop_faces, real_counts)
             added = len(self.edges) - real_edge_count
             if added:
@@ -181,7 +332,34 @@ class Mesh:
         if connectivity_cache is not None and cached is None:
             connectivity_cache.put(topology_key, topology_counts, topology_inputs, topology, loop_faces)
 
+    def _view_value(self,name,view_matrix,perspective,compute,*options,borrow=False):
+        cache=getattr(self,'_view_inputs',None)
+        if cache is None:
+            return compute(view_matrix,perspective,*options)
+        key=(name,bool(perspective),options,np.asarray(view_matrix,np.float64).tobytes())
+        value=cache.get(key)
+        if value is None:
+            value=compute(view_matrix,perspective,*options)
+            value.flags.writeable=False
+            cache[key]=value
+        return value if borrow else value.copy()
+
+    def _detached_route(self,view,perspective):
+        """Read-only rows for two consumers of the same private live frame."""
+        silhouette=self._view_value('silhouettes',view,perspective,self._silhouettes,False,borrow=True)
+        kinds=self._view_value('categories',view,perspective,self._categories,borrow=True)
+        if len(self.normals):
+            facing=self._view_value('facing',view,perspective,self._facing,borrow=True)
+        else:
+            facing=np.empty(0,np.bool_)
+            facing.flags.writeable=False
+        return silhouette,kinds,facing
+
     def silhouettes(self,view_matrix,perspective,*,exclude_orthographic_grazing=False):
+        return self._view_value('silhouettes',view_matrix,perspective,self._silhouettes,
+                                bool(exclude_orthographic_grazing))
+
+    def _silhouettes(self,view_matrix,perspective,exclude_orthographic_grazing):
         if not len(self.triangles):return np.zeros(len(self.edges),bool)
         inv=np.linalg.inv(np.asarray(view_matrix,np.float64))
         if perspective:
@@ -203,11 +381,17 @@ class Mesh:
         return selected
 
     def facing(self,view_matrix,perspective):
+        return self._view_value('facing',view_matrix,perspective,self._facing)
+
+    def _facing(self,view_matrix,perspective):
         inv=np.linalg.inv(np.asarray(view_matrix,dtype=np.float64))
         return (np.einsum('ij,ij->i',self.normals,inv[:3,3]-self.centers)>=0.0 if perspective
                 else self.normals@inv[:3,2]>=0.0)
 
     def categories(self,view_matrix,perspective):
+        return self._view_value('categories',view_matrix,perspective,self._categories)
+
+    def _categories(self,view_matrix,perspective):
         """Return one autonomous source kind per real edge; no native credit."""
         kind=np.zeros(len(self.edges),np.int8)
         kind[self.smoothing]=3
@@ -334,10 +518,19 @@ class Geometry:
         rows = [row.selected_edges(view_matrix, perspective, settings) for row in self.meshes]
         return np.concatenate(rows) if rows else np.empty((0, 2, 3), dtype=np.float32)
 
-    def segment_records(self, view_matrix, perspective, settings):
+    def segment_records(self, view_matrix, perspective, settings, *, authored=None):
         rows=[];supports=[]
         for row in self.meshes:
             ids=row.selected_indices(view_matrix,perspective,settings)
+            if authored is not None:
+                pen = np.zeros(len(ids),bool)
+                if settings.marked_edges:
+                    pen |= row.marks[ids]
+                if settings.open_edges:
+                    pen |= row.counts[ids]==0
+                if getattr(settings,'wireframe_edges',False):
+                    pen |= ids < row.original_edge_count
+                authored.append(pen)
             rows.append(row.vertices[row.edges[ids]])
             tags=np.where(row.triangle_supports[ids]>=0,row.triangle_supports[ids]+row.face_offset,0)
             supports.append(tags.astype(np.float32))

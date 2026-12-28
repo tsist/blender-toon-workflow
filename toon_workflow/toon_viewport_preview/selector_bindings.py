@@ -74,7 +74,10 @@ def checked_meta(meta,count):
         need(type(meta[kind]) in (list,tuple) and all(type(x) is str for x in meta[kind]),'Invalid captured selector identities')
     values=np.asarray(meta['materials'])
     need(values.shape==(count,) and values.dtype.kind in 'US','Invalid captured material selector identities')
-    detached = np.broadcast_to(values[:1].copy(), values.shape) if uniform(values) else values.copy()
+    from .material_arrays import _borrow_ai
+    detached=_borrow_ai(values)
+    if detached is None:
+        detached = np.broadcast_to(values[:1].copy(), values.shape) if uniform(values) else values.copy()
     result = dict(objects=list(meta['objects']),collections=list(meta['collections']),materials=detached)
     if 'smear_source' in meta:
         aliases = meta['smear_slots']
@@ -84,17 +87,32 @@ def checked_meta(meta,count):
         result.update(smear_source=meta['smear_source'], smear_slots=dict(aliases))
     return result
 
-def face_membership(name,face_names,group,meta=None):
+def route_membership(name,face_names,group,meta=None):
+    return face_membership(name,face_names,group,meta,_sparse=True)
+
+
+def face_membership(name,face_names,group,meta=None,*,_sparse=False):
     """One predicate used by boundary, phase and both intersection consumers."""
     from .material_arrays import membership
+    def matched(whole,values,targets):
+        # Native gather discards whole-object and all-false material masks.
+        # Preserve general membership for non-standard columns and lists.
+        if (_sparse and type(values) is np.ndarray and values.ndim == 1 and
+                values.dtype.kind == 'U' and type(targets) in (list,tuple)):
+            if not targets:
+                return whole,None
+            if (whole or (len(values) and values.strides==(0,))) and all(type(t) is str for t in targets):
+                if whole or values[0] not in targets:
+                    return whole,None
+        return whole,membership(values,targets)
     get=group.get if isinstance(group,dict) else lambda k,default=None:getattr(group,k,default)
     selection=get('selection')
     if selection is None:
         objects, materials = get('object_ids'), get('material_names')
         if meta and 'smear_source' in meta:
             materials = [*materials, *(slot for slot, source in meta['smear_slots'].items() if source in materials)]
-            return name in objects or meta['smear_source'] in objects, membership(face_names, materials)
-        return name in objects, membership(face_names, materials)
+            return matched(name in objects or meta['smear_source'] in objects, face_names, materials)
+        return matched(name in objects, face_names, materials)
     need(meta is not None,'Explicit selectors require captured datablock identities')
     whole=bool(set(selection['objects'])&set(meta['objects']) or set(selection['collections'])&set(meta['collections']))
-    return whole,membership(meta['materials'],selection['materials'])
+    return matched(whole,meta['materials'],selection['materials'])

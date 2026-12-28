@@ -68,6 +68,32 @@ xy=np.array([[[0.,0.],[0.,2.]],[[.001,0.],[.001,2.]]])
 values=np.ones((2,2,3)); gain=np.array([[1.,1.],[0.,0.]])
 delta,_=ink._join(xy,values,gain,np.ones((2,2))*3,.8,.1,np.arange(4).reshape(2,2))
 assert np.allclose(delta[:,0,0],[.8,0.])
+# The live classifier may defer strict depth rounding. A camera must replay it.
+with vis.live_projection():
+    live_flags=np.zeros(1,bool)
+    vis._clip_positive(np.array([1.]),np.array([-1.e-21]),np.zeros(1),np.ones(1),strict=True,unresolved=live_flags)
+    assert not live_flags.any()
+from toon_workflow.toon_viewport_preview import fixed_camera_playback as fixed, selector_bindings
+from unittest.mock import patch
+job=NS(source=scene,screen=None,area=None,space=None,mutating=False,state='READY',sampled_author=[('same',)])
+with patch.object(fixed, '_session', job), patch.object(fixed, '_line_options', return_value=('same',)):
+    fixed.line_changed(scene)
+    assert job.state=='READY'
+    job.mutating=True
+    fixed.line_changed(scene, force=True)
+    assert job.state=='READY'
+    job.mutating=False
+    fixed.line_changed(scene, force=True)
+    assert job.state=='INVALID'
+meta=selector_bindings.checked_meta(dict(objects=[],collections=[],materials=np.array(['baseink','other']),
+    smear_source='QA_MESH',smear_slots={'ink':'baseink'}),2)
+faces=np.array(['ink','other'])
+for fn in (selector_bindings.face_membership,selector_bindings.route_membership):
+    group=dict(object_ids=[],material_names=['baseink'])
+    whole, mask=fn('QA_SHADOW',faces,group,meta)
+    assert not whole and mask.tolist()==[True,False]
+    group.update(object_ids=['QA_MESH'])
+    assert fn('QA_SHADOW',faces,group,meta)[0]
 flags=np.zeros(1,bool)
 vis._clip_positive(np.array([1.]),np.array([-1.e-21]),np.zeros(1),np.ones(1),unresolved=flags)
 assert flags.all()

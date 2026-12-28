@@ -90,7 +90,8 @@ def _publish(adapter, meshes, frames, diagnostics, domain_keys, parameters, mini
         raw, converted, _, clip, positions, facing, face_normals, valid, zero_edges, zero_faces, repeated = columns
         _, raw_tri, starts, _, _, edges, loop_edges, materials, polygons = raw
         triangles = converted[1]
-        topology = adapter._triangle_edge_topology(len(positions), triangles)
+        from .... import tape
+        topology = tape.connectivity(i,len(positions),triangles,adapter._triangle_edge_topology)
         topology.update(normals=facing, valid=valid, zero_area_triangle_ids=np.flatnonzero(~valid).tolist())
         original = mesh['original_edge_count']
         arrays = dict(co=positions, edges=edges[:original], triangles=raw_tri, triangle_polygon=polygons,
@@ -107,7 +108,8 @@ def _publish(adapter, meshes, frames, diagnostics, domain_keys, parameters, mini
         prepared.append(row)
         if not reuse or not count.fully_in_depth:
             occluders.extend(adapter._perspective_index_objects((mesh,), (row,), parameters, minimum, mvp,
-                                                                checkpoint, indexed=True, clips=(clip,)))
+                                                                checkpoint, indexed=True, clips=(clip,),
+                                                                _published=(positions,repeated) if reuse else None))
             continue
         if repeated.any():
             source = np.flatnonzero(~repeated)

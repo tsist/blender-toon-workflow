@@ -1,10 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Check the source-built ELF's public exports and a real two-segment chain; never open the Windows DLL."""
+"""Check the source-built ELF's public exports and a real two-segment chain; use the frozen Linux ABI."""
 import argparse
 import ctypes as ct
 import json
 from pathlib import Path
-import re
 import subprocess
 
 def main():
@@ -13,14 +12,11 @@ def main():
     args = ap.parse_args()
     so = args.so.resolve(strict=True)
     root = Path(__file__).resolve().parents[1]
-    dll = root / "toon_workflow/toon_viewport_preview/_native_runtime/bin/toon_outline_core.dll"
-    pe = subprocess.check_output(["objdump", "-p", str(dll)], text=True)
-    # GNU binutils has two export-table text layouts. Both list public names
-    # after a bracketed ordinal. Restrict parsing to the named export table.
-    table = pe.split("[Ordinal/Name Pointer] Table", 1)[1].split("\n\n", 1)[0]
-    expected = set(re.findall(r"^\s*\[\s*\d+\]\s+(?:\+base\[\s*\d+\]\s+[0-9a-fA-F]+\s+)?([A-Za-z_]\w*)\s*$", table, re.M))
-    if "walk_boundary" not in expected or "core_cancel_create" not in expected:
-        raise RuntimeError("Could not read the bundled Windows public export table")
+    # Frozen public names from the 1.5.1 Windows library. Subsequent
+    # Windows-only additions do not change the standalone Linux target.
+    expected = set((root / "tests/linux_native_exports.txt").read_text("ascii").splitlines())
+    if len(expected) != 129 or not {"walk_boundary", "core_cancel_create"} <= expected:
+        raise RuntimeError("Invalid Linux export baseline")
     nm = subprocess.check_output(["nm", "-D", "--defined-only", str(so)], text=True)
     actual = {line.split()[-1] for line in nm.splitlines() if line.strip()}
     if expected - actual:

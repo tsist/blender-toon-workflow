@@ -139,14 +139,113 @@ def attach_plan(document, groups):
     return any(row['enabled'] for row in rows.values())
 
 
+
+_route_an=None
+
+def _perspective_an(m,view,checkpoint):
+    import numpy as np
+    if _route_an is None or len(m.extra_triangles)>1024:return None
+    nt,nf,ne=len(m.triangles),len(m.normals),len(m.edges)
+    if not(2048<=ne<=2000000 and 0<nt<=2000000 and 0<nf<=2000000):return None
+    cache=m._view_inputs
+    sig=np.asarray(view,np.float64)
+    if sig.shape!=(4,4) or type(cache) is not dict:return None
+    keys=[(label,True,options,sig.tobytes()) for label,options in (
+          ('silhouettes',(False,)),('categories',()),('facing',()))]
+    if any(k in cache for k in keys):return None
+    ins=[]
+    for x,dtype,shape in ((m.triangle_normals,np.float64,(nt,3)),(m.triangle_centers,np.float64,(nt,3)),
+                           (m.normals,np.float64,(nf,3)),(m.centers,np.float64,(nf,3)),
+                           (m.triangle_supports,np.int32,(ne,2)),(m.triangle_edge_count,np.int64,(ne,)),
+                           (m.counts,np.int64,(ne,)),(m.smoothing,np.bool_,(ne,)),(m.marks,np.bool_,(ne,))):
+        if (type(x) is not np.ndarray or x.dtype!=dtype or x.shape!=shape or not x.flags.c_contiguous
+                or x.flags.writeable or not x.flags.aligned):
+
+            return None
+        ins.append(x)
+    eye=np.ascontiguousarray(np.linalg.inv(sig)[:3,3])
+    tri=np.empty(nt,bool)
+    face=np.empty(nf,bool)
+    outline=np.empty(ne,bool)
+    kinds=np.empty(ne,np.int8)
+    okay=_route_an(nt,nf,ne,(eye,*ins,tri,face,outline,kinds))
+    checkpoint()
+    if not okay:
+
+        return None
+    for edge,faces in m.extra_triangles:
+        selected=tri[faces]
+        outline[edge]=bool(np.any(selected) and not np.all(selected))
+        if not m.marks[edge]:
+            kinds[edge]=1 if outline[edge] else 2 if m.counts[edge]<=1 else 3 if m.smoothing[edge] else 0
+    out=outline,kinds,face
+
+    for key,column in zip(keys,out):
+        column.flags.writeable=False
+        cache[key]=column
+    return out
+
+def prepare_live_edges(frame, checkpoint):
+    """Populate one detached request while the object worker classifies.
+
+    All camera arrays are immutable here. Legacy consumers still receive
+    writable copies through Mesh.categories() and predicates().
+    """
+    import numpy as np
+    if not any(g.get('edge_sources',{}).get('enabled') for g in frame.plan['groups']):
+        return 0
+    view,perspective=frame.view,frame.perspective
+    signature=np.asarray(view,np.float64).tobytes(),bool(perspective)
+    ready=0
+    for mesh in frame.geometry.meshes:
+        checkpoint()
+        cache=getattr(mesh,'_view_inputs',None)
+        if cache is None or mesh.holdout:continue
+        # Only detached arrays qualify. Never publish a mutable source.
+        if any(a.flags.writeable for a in (mesh.marks,mesh.smoothing,
+                   mesh.material_boundary,mesh.normals,mesh.centers,mesh.normal_dot)):continue
+        fast_an=None
+        if perspective:
+            try:fast_an=_perspective_an(mesh,view,checkpoint)
+            except MemoryError:pass
+        outline,kinds,facing=mesh._detached_route(view,perspective) if fast_an is None else fast_an
+        checkpoint()
+        angles=cache.get('angles')
+        if angles is None:
+            angles=np.rad2deg(np.arccos(mesh.normal_dot))
+            angles.flags.writeable=False
+            cache['angles']=angles
+        values=dict(silhouette=outline,
+                    smoothing=mesh.smoothing,material=mesh.material_boundary,
+                    selected=mesh.marks,normal_angle=angles)
+        if not all(a.dtype==np.bool_ for k,a in values.items() if k!='normal_angle'):continue
+        mesh._live_edges=signature,kinds,facing,values
+        ready+=1
+    return ready
+
+
+def live_edges(mesh,view,perspective):
+    cached=getattr(mesh,'_live_edges',None)
+    if cached is None:return None
+    import numpy as np
+    return cached if cached[0]==(np.asarray(view,np.float64).tobytes(),bool(perspective)) else None
+
+
 def predicates(mesh, view, perspective):
     """Detach independent predicates; legacy single-valued kinds cannot supply them."""
     import numpy as np
-    return dict(silhouette=np.array(mesh.silhouettes(view, perspective), dtype=bool, copy=True),
+    cache=getattr(mesh,'_view_inputs',None)
+    angles=cache.get('angles') if cache is not None else None
+    if angles is None:
+        angles=np.rad2deg(np.arccos(mesh.normal_dot))
+        if cache is not None:
+            angles.flags.writeable=False
+            cache['angles']=angles
+    return dict(silhouette=np.asarray(mesh.silhouettes(view, perspective),dtype=bool).copy(),
                 smoothing=np.array(mesh.smoothing, dtype=bool, copy=True),
                 material=np.array(mesh.material_boundary, dtype=bool, copy=True),
                 selected=np.array(mesh.marks, dtype=bool, copy=True),
-                normal_angle=np.rad2deg(np.arccos(mesh.normal_dot)))
+                normal_angle=angles.copy() if cache is not None else angles)
 
 
 def object_active(group):

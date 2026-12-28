@@ -678,6 +678,10 @@ def _curve_samples(curve, boundary_samples, path, warnings, seen):
 def _number_list(value, label):
     _need(type(value) is list, label + ' must be a list')
     _need(1 <= len(value) <= 1024, label + ' must contain 1..1024 entries')
+    # Bounds exclude NaN and infinities. Use exactly typed float
+    # samples only; retain coercion and detailed errors for other rows.
+    if len(value)>=16 and all(type(x) is float and 0.<=x<=1. for x in value):
+        return value.copy()
     result = []
     for item in value:
         result.append(_number(item, label + ' entry',0.0,1.0))
@@ -891,7 +895,34 @@ def _native_curve_summary(editor_group_map):
     }
 
 
-def compile_preset(document, recipe):
+
+def _clone_text(value, memo=None):
+    # The private input came from json.loads, no external mapping aliases.
+    # Keep a memo even for repeated containers. Public inputs still use
+    # deepcopy; unusual leaves retain the ordinary copy protocol.
+    typ=type(value)
+    if typ in (float,int,str,bool,type(None)):return value
+    if memo is None:memo={}
+    tag=id(value)
+    if tag in memo:return memo[tag]
+    if typ is list:
+        result=value.copy()
+        memo[tag]=result
+        for j,item in enumerate(value):
+            if type(item) not in (float,int,str,bool,type(None)):
+                result[j]=_clone_text(item,memo)
+        return result
+    if typ is dict and all(type(k) is str for k in value):
+        result=value.copy()
+        memo[tag]=result
+        for k,item in value.items():
+            if type(item) not in (float,int,str,bool,type(None)):
+                result[k]=_clone_text(item,memo)
+        return result
+    return copy.deepcopy(value,memo)
+
+
+def compile_preset(document, recipe, *, _owned_recovery=None):
     """Compile the real C4 editor/boundary state into a style plan.
 
     The returned ``raw`` is a deep copy of the complete input document.  Each
@@ -906,6 +937,23 @@ def compile_preset(document, recipe):
     warnings = []
     seen = set()
 
+    bindings_snapshot = None
+    copy_group=copy.deepcopy
+    verified=owned_tree=None
+    if (_owned_recovery is not None and type(document) is dict
+            and type(document.get('request')) is dict and 'group_lifecycle' in document['request']):
+        from . import source_bindings
+        try:
+            try:
+                owned_tree=source_bindings._validated_copy(document)
+            except (ValueError,TypeError,RecursionError,MemoryError):
+                source_bindings._preflight(document)
+        except (ValueError,TypeError,RecursionError,KeyError,OverflowError):
+            # Preserve the original order and labels for invalid documents.
+            pass
+        else:
+            verified=document
+            copy_group=_clone_text
     document = _object(document, 'document')
     recipe = _object(recipe, 'recipe')
     _warn_unknown(document, _DOCUMENT_FIELDS, 'document', warnings, seen)
@@ -1161,8 +1209,8 @@ def compile_preset(document, recipe):
             'brush_slots': brush_slots,
             'uncompiled_brush_slots': uncompiled_slots,
             'brush_meta': brush_meta,
-            'raw': copy.deepcopy(boundary_group),
-            'editor_raw': copy.deepcopy(editor_group) if editor_group is not None else None,
+            'raw': copy_group(boundary_group),
+            'editor_raw': copy_group(editor_group) if editor_group is not None else None,
             'unconsumed': unconsumed,
         }
         for slot, compiled in brushes.items():
@@ -1180,12 +1228,21 @@ def compile_preset(document, recipe):
     wire_sources.attach_plan(document, groups)
     edge_sources.attach_plan(document, groups)
     from . import ix_sources
-    ix_sources.attach_plan(document, groups)
+    if verified is document:
+        intersections=ix_sources.records(document,_clone=copy_group)
+        for group in groups:
+            if group['id'] in intersections:
+                group['intersection_sources']=intersections[group['id']]
+    else:
+        ix_sources.attach_plan(document, groups)
     if any(key in request for key in ('wire_sources', 'edge_sources', 'intersection_sources', 'group_lifecycle')):
         # Resolve retained aliases even when wire is disabled: author identities
         # survive switching back to legacy sources, with no read-time migration.
         from .source_bindings import recover
-        recover(document)
+        if verified is document:
+            bindings_snapshot=source_bindings._validated_groups(document,intersections,copy_group)
+        else:
+            bindings_snapshot=recover(document)
 
     from . import selector_bindings
     selector_bindings.attach(document,groups)
@@ -1323,7 +1380,7 @@ def compile_preset(document, recipe):
         'groups': binding_rows,
     }
 
-    return {
+    result = {
         'schema': SCHEMA,
         'status': {
             'style_plan': 'compiled',
@@ -1352,7 +1409,8 @@ def compile_preset(document, recipe):
             'recipe_schema': recipe.get('schema'),
             'recipe_revision': recipe.get('revision'),
         },
-        'raw': copy.deepcopy(document),
+        'raw': (owned_tree if owned_tree is not None else _clone_text(document) if _owned_recovery is not None and bindings_snapshot is not None
+                else copy.deepcopy(document)),
         'recipe_raw': copy.deepcopy(recipe),
         'bindings': {
             'object': copy.deepcopy(object_bindings),
@@ -1375,6 +1433,9 @@ def compile_preset(document, recipe):
         'warnings': warnings,
         'dependencies': {'size_scale': copy.deepcopy(SIZE_SCALE_DEPENDENCY)},
     }
+    if bindings_snapshot is not None and _owned_recovery is not None:
+        _owned_recovery.append(bindings_snapshot)
+    return result
 
 
 __all__ = [

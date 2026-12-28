@@ -75,7 +75,7 @@ def _world_sources(pencil, request, checkpoint):
         parts['intersection_exact_cases'] = stats['exact_boundary_fallbacks']
 
 
-def _phase_from_parents(viewport, request, partition, checkpoint):
+def _phase_from_parents(viewport, request, partition, checkpoint, join=None):
     frame, parts = request.frame, request.parts
     geometry = frame.geometry
     phase = frame.chain_phase
@@ -89,7 +89,38 @@ def _phase_from_parents(viewport, request, partition, checkpoint):
             share_geometry=True, phase_inputs=(partition, getattr(geometry, 'intersection_sources', None))), checkpoint)
         if viewport.dash_controls.needs_metric(frame.dash_patterns):
             payload['include_dash_metric'] = True
-        phase = viewport.chain_compute.compute_snapshot(payload, checkpoint)
+        # Only the live chain metric may extend behind-eye endpoints.
+        # Actual stroke projection and the output job keep their own clipping.
+        if frame.perspective:
+            payload['viewport_chain_metric'] = True
+        chain = viewport.chain_compute
+        if join is None:
+            phase = chain.compute_snapshot(payload, checkpoint)
+        else:
+            joined = False
+            def complete():
+                nonlocal joined
+                checkpoint()
+                ready = join()
+                if ready is not None:
+                    for row in payload['meshes']:
+                        if 'edge_predicates' in row:
+                            index = row['mesh_index']
+                            row['edge_predicates'].update(object_parent=ready['parents'][index],
+                                                           object_open=ready['opened'][index])
+                checkpoint()
+                joined = True
+            if payload['plan'].get('line_batches') and not payload.get('include_dash_metric'):
+                token = chain._pending_masks.set((payload, complete))
+                try:
+                    phase = chain.compute_snapshot(payload, checkpoint)
+                    if not joined:
+                        raise RuntimeError('Detached line job did not receive object masks')
+                finally:
+                    chain._pending_masks.reset(token)
+            else:
+                complete()
+                phase = chain.compute_snapshot(payload, checkpoint)
     parts['chain_ms'] = (perf_counter() - started) * 1000
     return phase
 
@@ -128,11 +159,15 @@ def _parallel_inputs(viewport, pencil, request, checkpoint, pool, tokens, prepar
         started = perf_counter()
         from .capture_prepare import active_batch
         captured = getattr(geometry, 'capture_prepare', None)
+        tape=pencil('tape')
+        flag=tape.object_scope.set(bool(tape.lib and pencil('stream_index').lib and request.frame.compact_brush_records))
         token = active_batch.set(captured)
         try:
-            return object_view.classify_render(prepared.payload, parent_checkpoint, receive_parents)[0]
+            with pencil('_object_core.analytic_visibility').live_projection():
+                return object_view.classify_render(prepared.payload, parent_checkpoint, receive_parents)[0]
         finally:
             active_batch.reset(token)
+            tape.object_scope.reset(flag)
             if captured is not None:
                 parts.update(captured.projection_receipt())
             parts['object_ms'] = (perf_counter() - started) * 1000
@@ -149,10 +184,22 @@ def _parallel_inputs(viewport, pencil, request, checkpoint, pool, tokens, prepar
             prepare_paint()
             parts['paint_prepare_end_ms'] = (perf_counter() - clock) * 1000
         if request.chain_inputs is not None and request.frame.chain_phase is None:
-            partition = _await_worker(future, checkpoint, parents=parents)
+            # Only this request writes the wrapper-local predicate cache.
+            # Object classification reads its own immutable array snapshots.
+            def edge_checkpoint():
+                checkpoint()
+                if future.done():
+                    future.result()
+            if environ.get('TOON_VIEWPORT_SHARED_EDGES','1')=='1':
+                start=perf_counter()
+                parts['view_edge_rows']=pencil('edge_sources').prepare_live_edges(request.frame,edge_checkpoint)
+                parts['view_edge_ms']=(perf_counter()-start)*1000.
+            def join():
+                parts['chain_join_ms'] = (perf_counter() - clock) * 1000
+                return _await_worker(future, checkpoint, parents=parents)
             parts['chain_start_ms'] = (perf_counter() - clock) * 1000
             parts['chain_start_ns'] = perf_counter_ns()
-            phase = _phase_from_parents(viewport, request, partition, checkpoint)
+            phase = _phase_from_parents(viewport, request, None, edge_checkpoint, join)
             parts['chain_end_ms'] = (perf_counter() - clock) * 1000
             parts['chain_end_ns'] = perf_counter_ns()
         else:
@@ -169,6 +216,294 @@ def _parallel_inputs(viewport, pencil, request, checkpoint, pool, tokens, prepar
             wait((future,))
 
 
+
+class _IXWindow:
+    mode = 'run'
+
+    def __init__(self,pencil,request,pool,tokens,task):
+        self.pencil,self.request,self.pool,self.tokens,self.task=pencil,request,pool,tokens,task
+        self.parts=request.parts
+        self.stop=Event()
+        self.ticket=self.future=self.output=None
+        self.start=self.serial=self.calls=self.used=self.wait_ns=0
+        self.reason='no_stage'
+        self.cancelled=pencil('phase_jobs').PhaseCancelled
+
+    def stage(self,staged):
+        if self.start:
+            self.reason='duplicate_stage'
+            self.stop.set()
+            return
+        self.start=True
+        try:
+            f=self.request.frame
+            if not self.request.need_intersections: return self.decline('disabled')
+            if not f.compact_source_alpha: return self.decline('expanded_alpha')
+            if self.task is None or not self.task.future.done(): return self.decline('paint_pending')
+            if not self.pool or not self.tokens: return self.decline('no_executor')
+            if environ.get('TOON_AUDIT_VIEWPORT_ROUTES')!='1': return self.decline('legacy_route')
+            if not getattr(f.geometry,'intersection_sources',None): return self.decline('no_sources')
+            if any(ix['status']['state']=='pending' for sub,ix in staged): return self.decline('pending')
+            paint=self.task.future.result()
+            if not paint.lines or len(paint.lines)!=len(staged):return self.decline('line_count')
+            if any(type(row[2]) is not bool for row in paint.lines):return self.decline('visibility')
+            if not self.pencil('chain_compute')._phase_ix_merge:return self.decline('no_merge')
+            self.reason='eligible'
+            if self.mode!='clock': self.submit(f,paint,staged)
+        except self.cancelled:
+            raise
+        except Exception as err:
+            self.decline('stage_'+type(err).__name__)
+
+    def decline(self,reason):
+        self.reason=reason
+
+    def paint(self,fn,*args,**kw):
+        self.calls+=1
+        item=None
+        if self.mode!='clock' and self.future is not None:
+            item=self.fetch(args,kw)
+        if item is not None and self.mode=='run':
+            return self.adopt(item,args,kw)
+        result=yield from fn(*args,**kw)
+        if item is not None:self.compare(item,args,kw,result)
+        return result
+
+    def close(self):
+        self.stop.set()
+        if self.ticket is not None:self.ticket.cancel()
+        if self.future is not None:
+            self.future.cancel()
+            if not self.future.done():wait((self.future,))
+        # No detached references after the owner joins.
+        self.output=self.ticket=self.future=self.request=self.task=self.pool=None
+        self.paint_inputs=self.phase=None
+
+
+    def submit(self,f,paint,staged):
+        import numpy as np
+        from contextvars import Context
+        from types import SimpleNamespace
+        from copy import copy
+        from ..._playback_memory import physical_memory
+        if len(staged)>32 or not f.settings.intersection_enabled:return self.decline('line_limit')
+        if f.dash_patterns and any(self.pencil('strokes')._dash_for(f.dash_patterns,a,f.scale)
+                                   for a in f.dash_patterns):return self.decline('dash')
+        if (physical_memory()[1] or 0)<1024**3:return self.decline('memory')
+        if not 0<len(f.geometry.intersection_sources['world'])<=65536:return self.decline('sources')
+        chain=self.pencil('chain_compute')
+        scope=chain._ix_p_contact
+        request=scope.get()
+        if (request is None or request.support is None or request.mode!='phase' or
+            not request.matches(f.geometry.intersection_sources,f.geometry.meshes,f.view,f.perspective)):
+            return self.decline('contact')
+        merged=chain._phase_ix_merge([ix['lookup'] for _,ix in staged])
+        if not hasattr(merged,'routes') or not 0<len(merged)<=65536:return self.decline('routes')
+        enabled=sorted({a for _,ix in staged for a in ix['enabled_actuals']})
+        phase=dict(intersection=merged,intersection_enabled_actuals=enabled,intersection_status=dict(state='ready'))
+        # No callbacks, future handles, capture controller or mutable boundary
+        # predicate dictionaries enter this job. The contact handle is held
+        # strongly until all read-only gathers finish, including cancellation.
+        meshes=tuple(SimpleNamespace(**{k:getattr(m,k) for k in ('name','triangle_polygons','face_material_names',
+                    'selector_meta','holdout','layers','triangles','triangle_loops') if hasattr(m,k)})
+                     for m in f.geometry.meshes)
+        geometry=SimpleNamespace(meshes=meshes,intersection_sources=f.geometry.intersection_sources)
+        private=replace(f,geometry=geometry,chain_phase=phase,paint_preparation=paint)
+        contact=copy(request)
+        support=copy(request.support)
+        support.rows=dict(support.rows)
+        support.decisions=dict(support.decisions)
+        support.size=8*1024**2
+        table=copy(support.table)
+        table._eligible=dict(table._eligible)
+        table._matches=dict(table._matches)
+        table.supports=[copy(x) for x in table.supports]
+        table._mask_budget=table._mask_bytes
+        support.table=table
+        support.paint=True
+        contact.mode='paint'
+        contact.support=support
+        self.paint_inputs=paint
+        self.phase=phase
+        self.columns=self.pencil('source_alpha_columns')
+        self.errors=np.geterr()
+        self.ticket=self.tokens.create()
+        self.future=self.pool.submit(Context().run,self.ticket.run,_ix_p_work,
+            private,scope,contact,self.stop,self.cancelled,self.errors,self.columns,
+            self.pencil('native_routed').create,self.pencil('intersection_strokes').add_layers_steps,
+            self.pencil('_object_core.analytic_visibility').live_projection)
+        self.reason='sent'
+
+    def fetch(self,args,kw):
+        if self.reason not in ('sent','adopt','equal'):return None
+        check=kw['checkpoint']
+        check()
+        try:
+            if self.output is None:
+                self.output=_await_worker(self.future,check)
+            index=self.calls-1
+            line,plan,visible=self.paint_inputs.lines[index]
+            f=self.request.frame
+            geo,current,view,projection,perspective,width,height,scale,settings,buckets=args
+            actual=kw['chain_phase']
+            roles=self.phase['intersection'].routes
+            ready=actual['intersection'].routes
+            if (geo is not f.geometry or settings is not f.settings or view is not f.view or projection is not f.projection
+                or (perspective,width,height,scale)!=(f.perspective,f.width,f.height,f.scale)
+                or current['raw'] is not plan['raw'] or current.get('viewport_intersection_plan') is not plan.get('viewport_intersection_plan')
+                or current['_line_function_visibility']!=visible or not current['_native_routed']
+                or kw['_effects'] is not self.paint_inputs.effects or kw['map_amounts'] is not f.map_amounts
+                or kw['dash_patterns'] is not f.dash_patterns or kw['allow_capture']
+                or kw['include_provenance']!=_ix_provenance(f,plan,visible,self.paint_inputs.effects)
+                or actual['intersection_status']['state']!='ready'
+                or actual['intersection_enabled_actuals']!=self.phase['intersection_enabled_actuals']
+                or len(roles)!=len(ready) or any(ready.get(k) is not v for k,v in roles.items())):
+                return self.decline('changed')
+            result,rows,private=self.output[index]
+            master=current['_source_alpha_curves']
+            draft,joined=_ix_rebind(self.columns,master,private,rows,check)
+            # Prepare a complete replacement before touching either public table.
+            lengths={k:len(v) for k,v in buckets.items()}
+            target=dict(buckets)
+            for key,seq in joined.items():target[key]=[*target.get(key,()),*seq]
+            check()
+            return result,master,draft,target,lengths
+        except self.cancelled:
+            raise
+        except Exception as err:
+            self.decline('fetch_'+type(err).__name__)
+
+    def adopt(self,item,args,kw):
+        result,master,draft,target,_=item
+        kw['checkpoint']()
+        master.rows,master._codes=draft.rows,draft._codes
+        args[-1].update(target)
+        self.used+=1
+        self.reason='adopt'
+        return result
+
+    def compare(self,item,args,kw,result):
+        expected,master,draft,target,lengths=item
+        check=kw['checkpoint']
+        try:
+            if len(master.rows)!=len(draft.rows) or any(a.original is not b.original
+                    for a,b in zip(master.rows,draft.rows)):raise ValueError('curves')
+            actual=args[-1]
+            if list(target)!=list(actual):raise ValueError('bucket order')
+            _ix_equal(expected,result,self.columns,check)
+            for k in target:
+                n=lengths.get(k,0)
+                _ix_equal(target[k][n:],actual[k][n:],self.columns,check)
+            self.used+=1
+            self.reason='equal'
+        except self.cancelled:
+            raise
+        except Exception as err:
+            self.decline('mismatch_'+type(err).__name__)
+
+
+def _ix_provenance(frame,plan,visibility,effects):
+    return bool(frame.include_provenance or effects or visibility or 'line_functions' in plan['raw']['request'])
+
+
+def _ix_p_work(frame,scope,contact,stop,cancelled,errors,columns,create,draw,projection):
+    import numpy as np
+    def check():
+        if stop.is_set():raise cancelled('Detached intersection paint cancelled')
+    check()
+    prior=scope.set(contact)
+    try:
+        with projection(), np.errstate(**errors):
+            native=create()
+            if not native:raise ValueError('native')
+            base=native.solid_route
+            remaining=131072
+            def bounded(*args):
+                nonlocal remaining
+                check()
+                count,brush=len(args[0]),args[4]
+                knots,_,w,_,a=native.prepared_curves(brush)
+                midpoint=(len(w) and brush['width_map'] is not None) or (len(a) and brush['alpha_map'] is not None)
+                remaining-=count*max(1,len(knots)-1)*(2 if midpoint else 1)
+                if remaining<0:raise MemoryError('speculative stroke budget')
+                result=base(*args)
+                if result[0] is None:raise ValueError('serial fallback')
+                return result
+            native.solid_route=bounded
+            try:
+                output=[]
+                paint=frame.paint_preparation
+                shared={}
+                for _,plan,visible in paint.lines:
+                    check()
+                    rows={}
+                    private=columns.Curves()
+                    local=dict(plan,_line_function_visibility=visible,_source_alpha_curves=private,_native_routed=native)
+                    seq=draw(frame.geometry,local,frame.view,frame.projection,frame.perspective,
+                        frame.width,frame.height,frame.scale,frame.settings,rows,allow_capture=False,
+                        include_provenance=_ix_provenance(frame,plan,visible,paint.effects),
+                        chain_phase=frame.chain_phase,map_amounts=frame.map_amounts,dash_patterns=frame.dash_patterns,
+                        dash_budget=dict(sources=0,intervals=0,styled=0),checkpoint=check,
+                        _effects=paint.effects,_support_cache=shared)
+                    report=consume(seq,check)
+                    output.append((report,rows,private))
+                return output
+            finally:
+                del native.solid_route
+    finally:
+        scope.reset(prior)
+
+
+def _ix_rebind(columns,master,source,buckets,check):
+    import numpy as np
+    if type(master) is not columns.Curves:raise TypeError('registry')
+    draft=columns.Curves()
+    draft.rows=list(master.rows)
+    draft._codes=dict(master._codes)
+    mapping=[]
+    for row in source.rows:
+        check()
+        key=id(row.original)
+        if key not in draft._codes:
+            draft._codes[key]=len(draft.rows)
+            draft.rows.append(row)
+        mapping.append(draft._codes[key])
+    remap=np.asarray(mapping,dtype=np.int32)
+    joined={}
+    for k,items in buckets.items():
+        joined[k]=[]
+        for layer in items:
+            check()
+            refs=layer.get('alpha_references')
+            if refs is not None:
+                if (type(refs) is not columns.References or refs.curves is not source
+                        or refs.codes.dtype!=np.int32 or refs.codes.shape!=(len(refs),)
+                        or (len(refs) and (refs.codes.min()<0 or refs.codes.max()>=len(mapping)))):
+                    raise ValueError('unbound alpha references')
+                layer=dict(layer,alpha_references=replace(refs,curves=master,codes=remap[refs.codes]))
+            elif len(layer['projected']):raise ValueError('legacy references')
+            joined[k].append(layer)
+    return draft,joined
+
+
+def _ix_equal(x,y,columns,check):
+    import numpy as np
+    check()
+    if x is y:return
+    if type(x) is not type(y):raise TypeError('type')
+    if isinstance(x,np.ndarray):
+        if x.dtype!=y.dtype or x.shape!=y.shape or x.tobytes()!=y.tobytes():raise ValueError('column')
+    elif isinstance(x,columns.References):
+        if x.curves is not y.curves:raise ValueError('registry')
+        for field in ('xy','maps','weights','phases','scales','codes'):
+            _ix_equal(getattr(x,field),getattr(y,field),columns,check)
+    elif type(x) is dict:
+        if list(x)!=list(y):raise ValueError('keys')
+        for k in x:_ix_equal(x[k],y[k],columns,check)
+    elif type(x) in (tuple,list):
+        for a,b in zip(x,y,strict=True):_ix_equal(a,b,columns,check)
+    elif x!=y:raise ValueError('value')
+
 def compute_view(viewport, pencil, request, checkpoint, *, object_pool=None, tokens=None, paint_pool=None):
     if paint_pool is None or request.paint_revision is None:
         return _compute_view(viewport, pencil, request, checkpoint, object_pool, tokens)
@@ -176,12 +511,34 @@ def compute_view(viewport, pencil, request, checkpoint, *, object_pool=None, tok
     task = PaintTask(paint_pool, request.paint_revision, request.frame, request.parts,
                      pencil('phase_jobs').PhaseCancelled)
     try:
-        return _compute_view(viewport, pencil, request, checkpoint, object_pool, tokens, task)
+        state=_IXWindow(pencil,request,paint_pool,tokens,task)
+        scope=viewport.chain_compute._ix_p_context
+        marker=scope.set(state)
+        try:
+            return _compute_view(viewport, pencil, request, checkpoint, object_pool, tokens, task)
+        finally:
+            scope.reset(marker)
+            state.close()
     finally:
         task.close()
 
 
 def _compute_view(viewport, pencil, request, checkpoint, object_pool, tokens, paint_task=None):
+    var=pencil('material_arrays')._current_ai
+    data=[{},0,0,0,0]
+    index=pencil('stream_index')
+    tape=pencil('tape')
+    enabled=bool(tape.lib and index.lib and request.frame.compact_brush_records)
+    scope=index.active.set(enabled)
+    ticket=tape.begin(enabled)
+    token=var.set(data)
+    try:
+        return _compute_base_ai(viewport,pencil,request,checkpoint,object_pool,tokens,paint_task)
+    finally:
+        var.reset(token)
+        tape.current.reset(ticket)
+        index.active.reset(scope)
+def _compute_base_ai(viewport, pencil, request, checkpoint, object_pool, tokens, paint_task=None):
     """Pure array work in one request. The main thread owns Blender and Vulkan."""
     frame, parts = request.frame, request.parts
     geometry = frame.geometry
@@ -235,6 +592,11 @@ def _compute_view(viewport, pencil, request, checkpoint, object_pool, tokens, pa
         result, object_partition = pencil('style_job').compute_style(
             replace(frame, chain_phase=phase, paint_preparation=paint), checkpoint)
     parts['style_ms'] = (perf_counter() - started) * 1000
+    if frame.compact_brush_records:
+        started = perf_counter()
+        layers, report = result
+        result = pencil('drawing').prepare_live_layers(layers, geometry, viewport._live_ink_mode, checkpoint), report
+        parts['detached_pack_ms'] = (perf_counter() - started) * 1000
     return result, phase, object_partition, getattr(geometry, 'intersection_sources', None)
 
 
@@ -259,7 +621,7 @@ def rewrite_update(source):
     start = source.index(source_start)
     end = source.index(preparation_end, start)
     scheduling = '''    plan=self.effective_plan if settings.style_mode=='PRESET' else None
-    scale=min(1.,2048/max(width,height));rw,rh=max(1,round(width*scale)),max(1,round(height*scale))
+    scale,rw,rh=_preview_dimensions(width,height)
     matrix=rv3d.perspective_matrix.copy()
     if self.render_preparation is None:
         if settings.style_mode=='PRESET':
@@ -307,6 +669,7 @@ def install(viewport, pencil, adapter):
         return True
 
     def trial_settle_ready(state, now, idle, eligible):
+        idle = state._settle_delay(idle)
         return may_submit(state, now, idle, eligible) or state.navigation_release.ready(
             state.request, now, now - state.change_time, idle)
 
@@ -338,6 +701,16 @@ def install(viewport, pencil, adapter):
             state.geometry, plan, view, matrix, perspective, width, height, scale, settings,
             getattr(state, '_line_boil_active', False), state.chain_phase, state.map_amounts, state.dash_patterns,
             viewport.compact_raster_enabled(), True)
+        # Only this detached live frame receives the viewport coverage policy.
+        # Never append preview-only fields to the saved plan or export jobs.
+        # Redrawn strokes are resampled before coverage. Their shader reads
+        # the ordinary per-triangle policy table, never packed live flags.
+        if (not getattr(state, '_line_boil_active', False)
+                and plan['raw']['request'].get('toon_line_raster_profiles')):
+            profiles = viewport._preview_profiles(plan)
+            if profiles:
+                frame.geometry.live_profiles = profiles
+                frame = replace(frame, include_provenance=True)
         need_intersections = (settings.intersection_enabled and pencil('intersection_strokes')._plan(plan) is not None)
         parts = dict(state_id=id(state), request=state.request, frame=list(state.key[8]), scene_epoch=state.geometry_epoch,
                      geometry_id=id(state.geometry), native_at_submit=dict(runtime.metrics),
@@ -369,7 +742,13 @@ def install(viewport, pencil, adapter):
             wait_until_quiet(deadline, retired, checkpoint, cancelled)
             if deadline is not None:
                 parts['quiet_wait_ms'] = (perf_counter()-start)*1000
-            with runtime.frame_plan_scope():
+            with runtime.frame_plan_scope() as job, pencil('_object_core.analytic_visibility').live_projection():
+                revision = data.paint_revision
+                compiled = revision.ready_for(data.frame.plan, data.frame.scale) if revision else None
+                if job is not None and compiled is not None:
+                    job.borrow(data.frame.plan, compiled)
+                    data.frame.geometry._live_brush_rules = compiled.neutral
+                    data.parts['live_rules_reused'] = True
                 return compute_view(viewport, pencil, data, checkpoint, object_pool=object_pool,
                                     tokens=tokens, paint_pool=paint_pool)
 

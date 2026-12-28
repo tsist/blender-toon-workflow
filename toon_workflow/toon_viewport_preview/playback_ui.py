@@ -131,6 +131,16 @@ def _timer():
 
 
 @persistent
+def on_playback_pre(scene, *_):
+    playback_cache.playback_started(scene, bpy.context.window)
+
+
+@persistent
+def on_playback_post(*_):
+    playback_cache.playback_stopped()
+
+
+@persistent
 def on_frame_before(scene, *unused):
     playback_cache.frame_before(scene, *unused)
 
@@ -150,6 +160,7 @@ def on_save_pre(*unused):
 @persistent
 def on_load_pre(*unused):
     close(restore_time=False)
+    playback_cache.playback_stopped()
 
 
 @persistent
@@ -262,6 +273,8 @@ class TOONVIEWPORT_PT_playback_cache(bpy.types.Panel):
             requested_budget = info.get('requested_budget_bytes', info['budget_bytes'])
             if info['budget_bytes'] < requested_budget and state != 'ACTIVE':
                 layout.label(text=f'按可用内存调整预算 · 上限 {requested_budget / _MIB:.0f} MiB', icon='INFO')
+            if info.get('shading_limit') == 'SOLID':
+                layout.label(text='此缓存仅适用于实体视图', icon='INFO')
             if info.get('partial'):
                 layout.label(text=f'已保留完整帧 {first}–{last}，原目标到 {info["requested_last"]} 帧', icon='INFO')
             if state == 'BUILDING':
@@ -300,6 +313,8 @@ def register(*, capture_overlay=None):
             _classes.append(cls)
         handlers = bpy.app.handlers
         for collection, callback in ((handlers.frame_change_pre, on_frame_before),
+                                     (handlers.animation_playback_pre, on_playback_pre),
+                                     (handlers.animation_playback_post, on_playback_post),
                                      (handlers.depsgraph_update_post, on_graph_changed),
                                      (handlers.save_pre, on_save_pre), (handlers.load_pre, on_load_pre),
                                      (handlers.undo_pre, on_history_pre), (handlers.redo_pre, on_history_pre),
@@ -322,14 +337,18 @@ def unregister():
     fixed_camera_playback.unregister()
     if bpy.app.timers.is_registered(_timer):
         bpy.app.timers.unregister(_timer)
-    for collection, callback in reversed(_callbacks):
-        if callback in collection:
-            collection.remove(callback)
-    _callbacks.clear()
     try:
+        # The post-playback handler must observe animation_cancel. Removing
+        # it first leaves a stale owner on the second in-use check, which
+        # would keep an unmodified, stopped preview as a recovery scene.
         if _owner_view is not None or playback_cache.status()['state'] != 'IDLE':
             close(restore_time=True)
     finally:
+        for collection, callback in reversed(_callbacks):
+            if callback in collection:
+                collection.remove(callback)
+        _callbacks.clear()
+        playback_cache.playback_stopped()
         for cls in reversed(_classes):
             bpy.utils.unregister_class(cls)
         _classes.clear()

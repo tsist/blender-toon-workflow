@@ -67,6 +67,9 @@ def install(pencil,adapter):
         from .object_job.triangle_winding.bridge import install as install_winding
         runtime.object_winding = install_winding(pencil, dll, stack, runtime.metrics, cancellation.address)
         addon = pencil('addon')
+        from unittest.mock import patch as _pinned_patch
+        stack.enter_context(_pinned_patch.object(addon,'_current_probe_q',dll.text_comparator()))
+        stack.callback(setattr,addon,'_text_proof_q',None)
         frame_job = environ.get('TOON_AUDIT_FRAME_JOB') == '1'
         sequence_job = environ.get('TOON_AUDIT_SEQUENCE_JOB') == '1'
         if sequence_job:

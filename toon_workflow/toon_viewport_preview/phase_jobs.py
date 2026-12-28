@@ -90,6 +90,12 @@ class LatestPhaseJobs:
             raise value
         return True, value
 
+    def waiting(self, owner, ticket):
+        """Pump the queue without consuming a result or raising its error."""
+        self._main()
+        self._pump()
+        return not self._closed and self._latest.get(owner)==ticket and owner not in self._results
+
     def cancel(self, owner):
         self._main()
         self._latest.pop(owner, None)

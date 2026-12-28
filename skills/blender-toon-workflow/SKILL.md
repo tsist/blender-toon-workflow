@@ -2,12 +2,12 @@
 name: blender-toon-workflow
 description: 使用统一 Toon Workflow 插件与公共 blenderctl 制作和精修三渲二风格，涵盖区域着色与混合 PBR、风格化伪厚涂 4K 身体贴图与手足蚌壳 UV/指甲高光、面部 SDF 影形、头部与颈身法向、头发高光、Blender 5.3 实时眉眼透发、色阶配色与口腔舌影、二维视口描边、手绘重描（line boil）、按画面相对运动生成的二维拖影与速度线、镜头修形、环绕预览、5.3 视口防黑屏交付与后台线稿通道输出。接到角色或场景三渲二风格化、风格化皮肤贴图与手足 UV 优化、眉眼透发配置、套用或混搭运动画风、拍三换笔、停笔控制、描边防抖清噪排错或输出独立线色通道交下游合成时使用。
 metadata:
-  version: "1.5.1"
+  version: "1.5.2"
 ---
 
 # Blender 三渲二工作流
 
-在 Windows x64、Blender 5.3.0（构建 `02f0899d78e3`）上使用 Toon Workflow 1.5.1。按需求选择入口。
+在 Windows x64、Blender 5.3.0（构建 `02f0899d78e3`）上使用 Toon Workflow 1.5.2。图形界面可以独立使用。下文的公共命令行示例仍需单独的 1.5.1 工作目录，见[版本与目录设置](../../README.md#use-with-blenderctl-103)。
 
 - **二维动作拖影与速度线**用 [整段画风与原速审片](references/smear-art-direction.md) 的 `screen-smear`。按相机画面中的相对运动处理场景、角色与物体，可单独调整三类画风。
 - **手绘重描**用 `line-boil` 调节[换笔、分区和停笔](references/line-boil.md)。旧版骨骼连姿在同页的独立折叠区。旧作业保留原来版本和源文件。
@@ -16,11 +16,11 @@ metadata:
 
 ## 第一步：查真实入口，摸清场景与分层
 
-将 [blenderctl](https://github.com/tsist/blenderctl) 和 [blender-toon-workflow](https://github.com/tsist/blender-toon-workflow) 两个配套版本的仓库并排放置，在 `blenderctl` 根目录打开 PowerShell 7。使用 Python 3.12 或更高版本，将 `BLENDER_PATH` 设为 Blender 可执行文件的完整路径。使用公开构建对应的插件清单。
+将 [blenderctl](https://github.com/tsist/blenderctl) 和 [blender-toon-workflow 1.5.1](https://github.com/tsist/blender-toon-workflow/tree/f4f98b62ba3e208bad2afbfb30652438c5207991) 两个配套版本的仓库并排放置，在 `blenderctl` 根目录打开 PowerShell 7。使用 Python 3.12 或更高版本，将 `BLENDER_PATH` 设为 Blender 可执行文件的完整路径。使用公开构建对应的插件清单。
 
 ```powershell
 $ctl = './blenderctl.ps1'
-$env:BLENDERCTL_TOON_1_5_1_BUNDLE = (Resolve-Path ../blender-toon-workflow/toon_workflow -ErrorAction Stop).Path
+$env:BLENDERCTL_TOON_1_5_1_BUNDLE = (Resolve-Path ../blender-toon-workflow-1.5.1/toon_workflow -ErrorAction Stop).Path
 $env:PYTHONUTF8 = '1'
 $opts = @('--blender', $env:BLENDER_PATH, '--edition', 'toon@1.5.1', 'toon-workflow')
 & $ctl @opts describe

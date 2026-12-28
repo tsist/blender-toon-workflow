@@ -86,6 +86,9 @@ def boolean(value, label):
 
 def vector(value, count, lo, hi, label):
     need(type(value) is list and len(value)==count,label)
+    if (len(value)>=16 and type(lo) in (float,int) and type(hi) in (float,int)
+            and all(type(x) is float and lo<=x<=hi and math.isfinite(x) for x in value)):
+        return
     for x in value:
         scalar(x,lo,hi,label)
 

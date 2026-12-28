@@ -1,6 +1,6 @@
 # 二维拖影与速度线
 
-三渲二工作台 1.5.1。已验证的宿主为 Windows Blender 5.3.0，构建 `02f0899d78e3`。扩展标识与三渲二工作台旧版相同。测试时使用独立环境，保留生产版和原工程。
+三渲二工作台 1.5.1 和 1.5.2。已验证的宿主为 Windows Blender 5.3.0，构建 `02f0899d78e3`。扩展标识与三渲二工作台旧版相同。测试时使用独立环境，保留生产版和原工程。
 
 ## 用一份镜头试画
 
@@ -34,12 +34,12 @@
 
 ## 配套公共命令行
 
-图形界面可单独使用扩展。要批量处理，请将 [blenderctl](https://github.com/tsist/blenderctl) 与 [blender-toon-workflow](https://github.com/tsist/blender-toon-workflow) 两个仓库并排放置。在 `blenderctl` 根目录打开 PowerShell 7，使用 Python 3.12 或更高版本，将 `BLENDER_PATH` 设为 Blender 可执行文件的绝对路径。请使用与 CLI 所校验的清单一致的公开构建。
+1.5.2 的图形界面可独立使用。以下命令使用 [1.5.1 的插件目录](https://github.com/tsist/blender-toon-workflow/tree/f4f98b62ba3e208bad2afbfb30652438c5207991)，示例中的文件夹名为 `blender-toon-workflow-1.5.1`。要批量处理，请将 [blenderctl](https://github.com/tsist/blenderctl) 与 [blender-toon-workflow](https://github.com/tsist/blender-toon-workflow) 两个仓库并排放置。在 `blenderctl` 根目录打开 PowerShell 7，使用 Python 3.12 或更高版本，将 `BLENDER_PATH` 设为 Blender 可执行文件的绝对路径。请使用与 CLI 所校验的清单一致的公开构建。
 
 准备自己的短镜头 `shot.blend`，按实际位置修改下方路径。先核对工程保存的机位、帧段、合成和外链。下面的示例在新目录中应用角色拉形，关闭场景笔触，让物体使用赛璐璐画风。运行前先旁路工作副本中独立的文件输出，防止写到旧路径。
 
 ```powershell
-$env:BLENDERCTL_TOON_1_5_1_BUNDLE = (Resolve-Path ../blender-toon-workflow/toon_workflow -ErrorAction Stop).Path
+$env:BLENDERCTL_TOON_1_5_1_BUNDLE = (Resolve-Path ../blender-toon-workflow-1.5.1/toon_workflow -ErrorAction Stop).Path
 $env:PYTHONUTF8 = '1'
 $src = (Resolve-Path -LiteralPath ./shot.blend -ErrorAction Stop).Path
 $job = Join-Path $PWD ('ink-' + [guid]::NewGuid().ToString('N'))

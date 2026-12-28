@@ -5,10 +5,10 @@ SPDX-License-Identifier: GPL-3.0-or-later
 
 from .host_compat import is_supported_host
 
-__version__ = '1.5.1'
+__version__ = '1.5.2'
 
 bl_info = {'name': '三渲二工作台', 'author': 'Blender AI',
-           'version': (1,5,1), 'blender': (5,3,0), 'category': '3D View'}
+           'version': (1,5,2), 'blender': (5,3,0), 'category': '3D View'}
 _active=False
 _owned=set()
 

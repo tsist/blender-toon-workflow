@@ -34,7 +34,7 @@ _callbacks = []
 _pending_restores = {}
 _SESSION_ERRORS = (AttributeError, TypeError, ValueError, RuntimeError, ReferenceError, OSError, MemoryError)
 _EXIT_ON_PRESS = ('ESC', 'Z', 'LEFTMOUSE', 'MIDDLEMOUSE', 'RIGHTMOUSE', 'WHEELUPMOUSE', 'WHEELDOWNMOUSE',
-                  'G', 'R', 'S', 'TAB', 'X', 'DEL', 'H', 'F3',
+                  'G', 'R', 'S', 'TAB', 'X', 'DEL', 'H', 'F3', 'A',
                   'NUMPAD_0', 'NUMPAD_1', 'NUMPAD_2', 'NUMPAD_3', 'NUMPAD_4', 'NUMPAD_5',
                   'NUMPAD_6', 'NUMPAD_7', 'NUMPAD_8', 'NUMPAD_9', 'NUMPAD_PLUS', 'NUMPAD_MINUS')
 _EXIT_ON_GESTURE = ('TRACKPADPAN', 'TRACKPADZOOM', 'MOUSESMARTZOOM')
@@ -111,7 +111,7 @@ def _line_options(scene, screen, area, space):
     from . import addon
     settings = getattr(scene, addon.PROP)
     return (settings.enabled, viewport_scope.enabled(screen, area, space), settings.display_mode,
-            addon._style_signature(settings))
+            addon._style_signature(settings), _ptr(settings.preset_text), addon._retry_source(settings))
 
 
 def _mesh_active():
@@ -197,11 +197,14 @@ class _GPUHeadroom:
             self.process = None
 
 
-def _dependencies(layer, scene):
+def _dependencies(layer, scene, structure=None):
     pending = [scene, scene.world, scene.camera, getattr(scene, 'compositing_node_group', None)]
     for obj in layer.objects:
         pending.extend((obj, obj.data, getattr(obj.data, 'shape_keys', None)))
         pending.extend(slot.material for slot in obj.material_slots)
+        if structure is not None:
+            structure.append(tuple((_ptr(mod), mod.type, _playback_source_guard._fields(mod))
+                                   for mod in obj.modifiers))
     watched, properties = set(), []
     while pending:
         item = pending.pop()
@@ -221,9 +224,14 @@ def _dependencies(layer, scene):
         if keys is not None:
             pending.append(keys.action)
         pending.append(getattr(item, 'node_tree', None))
+        if structure is not None and hasattr(item, 'links'):
+            structure.append(tuple((_ptr(link.from_socket), _ptr(link.to_socket), link.is_muted)
+                                   for link in item.links))
         for node in getattr(item, 'nodes', ()):
             pending.extend((getattr(node, 'node_tree', None), getattr(node, 'image', None)))
-            for socket in node.inputs:
+            properties.append((node, 'mute'))
+            # Value/RGB constants are authored on output sockets.
+            for socket in (*node.inputs, *node.outputs):
                 if hasattr(socket, 'default_value'):
                     value = socket.default_value
                     if isinstance(value, (int, float, bool, str)) or hasattr(value, '__iter__'):
@@ -263,9 +271,7 @@ class _Session:
         self.line_options = _line_options(self.source, self.screen, self.area, self.space)
         self.line_enabled = all(self.line_options[:2])
         self.watched, self.properties = _dependencies(self.layer, self.source)
-        self.shared = None
-        self.author_signature = None
-        self.visibility = None
+        self.initial_author = self.sampled_author = self.author_state()
         self.next_author_check = 0.
         self.phase_deadline = monotonic() + 12.
         self.state, self.reason = 'BUILDING', None
@@ -280,12 +286,50 @@ class _Session:
         self.exit_keymap = None
         self.exit_items = []
         self.author_restored = False
+        self.requested_time = None
         self.restore_frame = None
         self.restore_view_layer = False
         self.restore_shading = None
         self.restore_time_done = False
         self.missed_preview_frame = None
         self.restored_display_fields = set()
+
+    def author_state(self):
+        # Take snapshots at a single evaluated time. Comparing all captured
+        # poses to frame one would reject legitimate animation and drivers.
+        structure = []
+        watched, properties = _dependencies(self.layer, self.source, structure)
+        return (_playback_source_guard.signature(self.layer), tuple(structure),
+                playback_cache._author_visibility(self.source, self.layer, self.space),
+                watched, tuple((_ptr(block), name) for block, name in properties),
+                playback_cache._shared_values(properties),
+                _line_options(self.source, self.screen, self.area, self.space))
+
+    def check_author(self):
+        if self.author_state() != self.sampled_author:
+            raise RuntimeError('作者场景、材质或描边已变化')
+
+    def check_owner(self):
+        wm = bpy.context.window_manager
+        if self.preview is None:
+            if self.window.scene != self.source or self.window.view_layer != self.layer:
+                raise RuntimeError('已离开作者场景或切换了视图层')
+            if _shared_author(self.window, wm, self.source):
+                raise RuntimeError('另一窗口正在使用同一作者场景')
+        elif (self.window.scene != self.preview or self.window.view_layer != self.preview.view_layers[0]
+              or _shared_author(self.window, wm, self.preview)
+              or _shared_author(self.window, wm, self.source)
+              or _frame(self.source) != self.source_time):
+            raise RuntimeError('固定机位的预览场景、窗口或视图层已变化')
+        elif self.preview_changed():
+            raise RuntimeError('固定机位预览场景内容已改变')
+
+    def preview_changed(self):
+        root = self.preview.collection
+        camera = self.preview_camera
+        return (bool(len(root.children)) or len(root.objects) != int(camera is not None)
+                or self.preview.camera != camera
+                or (camera is not None and (root.objects[0] != camera or camera.data != self.preview_camera_data)))
 
     def live_window(self):
         wm = bpy.context.window_manager
@@ -390,6 +434,16 @@ class _Session:
         self.pending = self.capture_token = None
 
     def capture_tick(self, now):
+        # Check before accepting pixels AND before advancing from a stored
+        # frame. Author edits can arrive between those two timer callbacks.
+        if self.pending is None or self.capture_token is not None:
+            # Flush edits from the previous UI event BEFORE entering the
+            # frame_set mutation. Otherwise a mesh edit and the next regular
+            # pose can arrive in one dependency update and look identical.
+            self.layer.update()
+            if self.state != 'BUILDING':
+                return
+            self.check_author()
         if self.pending is not None:
             self.store_window_frame()
             if self.pending is None:
@@ -403,10 +457,10 @@ class _Session:
         if len(self.files) == len(self.frames):
             with self.mutation():
                 self.source.frame_set(self.source_time[0], subframe=self.source_time[1])
+                self.layer.update()
                 self.update_local_settings(restore=True)
-            self.shared = playback_cache._shared_values(self.properties)
-            self.author_signature = _playback_source_guard.signature(self.layer)
-            self.visibility = playback_cache._author_visibility(self.source, self.layer, self.space)
+            self.sampled_author = self.initial_author
+            self.check_author()
             self.state = 'READY'
             return
         self.pending = self.frames[len(self.files)]
@@ -417,6 +471,10 @@ class _Session:
         self.line_drawn = None
         with self.mutation(), bpy.context.temp_override(window=self.window, area=self.area, region=self.region):
             self.source.frame_set(self.pending)
+            self.layer.update()
+        self.sampled_author = self.author_state()
+        if self.sampled_author[-1][:3] != self.line_options[:3]:
+            raise RuntimeError('固定机位采集期间切换了描边显示方式')
         self.area.tag_redraw()
 
     def load_texture(self, number):
@@ -436,6 +494,14 @@ class _Session:
         issue = _layout_issue(self.window, context.window_manager)
         if issue is not None:
             raise ValueError(issue)
+        self.check_owner()
+        # Flush same-turn edits outside mutation before entering the proxy.
+        self.layer.update()
+        if _session is not self or self.state != 'READY':
+            raise ValueError(self.reason or '固定机位画面已失效')
+        self.check_author()
+        if not self.canvas_valid() or _display(self.space, self.source) != self.expected_display:
+            raise ValueError('作者机位或显示设置已变化')
         with self.mutation(), bpy.context.temp_override(window=self.window, area=self.area, region=self.region):
             preview = self.preview = bpy.data.scenes.new('Toon · 固定机位预览')
             # A SOLID viewport still uses Workbench. Keeping the author's engine
@@ -453,6 +519,7 @@ class _Session:
                     ('type', 'lens', 'sensor_fit', 'sensor_width', 'sensor_height', 'shift_x', 'shift_y', 'clip_start', 'clip_end', 'ortho_scale'))
                 data.animation_data_clear()
                 proxy = self.preview_camera = bpy.data.objects.new('Toon · 固定机位', data)
+                proxy.hide_select = True
                 preview.collection.objects.link(proxy)
                 proxy.matrix_world = camera.matrix_world
                 preview.camera = proxy
@@ -488,6 +555,7 @@ class _Session:
             self.exit_keymap = None
 
     def display(self, context):
+        self.check_owner()
         if (context.scene != self.preview or self.space.shading.type != 'SOLID'
                 or self.space.overlay.show_overlays or self.space.show_gizmo or not self.canvas_valid()):
             raise RuntimeError('固定机位或预览显示已变化')
@@ -495,6 +563,9 @@ class _Session:
             raise RuntimeError('作者显示、灯光或颜色管理设置已变化')
         if _ui_state(self.space) != self.source_ui:
             raise RuntimeError('视口工具或面板布局已变化，恢复作者场景')
+        from . import addon
+        if self.line_options[-1] != addon._retry_source(getattr(self.source,addon.PROP)):
+            raise RuntimeError('固定机位描边样式文档已变化，恢复作者场景')
         if self.line_options[:2] != (self.source.toon_viewport_preview.enabled,
                 viewport_scope.enabled(self.screen, self.area, self.space)):
             raise RuntimeError('固定机位只能播放已经采样的描边开关状态')
@@ -533,27 +604,17 @@ class _Session:
         issue = _layout_issue(self.window, bpy.context.window_manager)
         if issue is not None:
             raise RuntimeError(issue)
-        if self.state == 'BUILDING' and _shared_author(self.window, bpy.context.window_manager, self.source):
-            raise RuntimeError('另一窗口正在使用同一作者场景，已停止逐帧采集')
+        self.check_owner()
         if self.state in {'UPLOADING', 'ACTIVE'} and self.space.shading.type != 'SOLID':
             raise RuntimeError('已选择原生着色，恢复作者视口')
         can_continue = self.check_resources(now)
         if not can_continue:
             return
-        if self.state in {'UPLOADING', 'ACTIVE'}:
-            if self.window.scene != self.preview:
-                raise RuntimeError('已离开固定机位场景')
-            if self.state == 'UPLOADING' and now > self.phase_deadline:
-                raise RuntimeError('固定机位纹理上传超时')
-        elif self.window.scene != self.source:
-            raise RuntimeError('已离开作者场景')
+        if self.state == 'UPLOADING' and now > self.phase_deadline:
+            raise RuntimeError('固定机位纹理上传超时')
         if self.state in {'READY', 'UPLOADING', 'ACTIVE'} and now >= self.next_author_check:
             self.next_author_check = now + .25
-            if (self.visibility != playback_cache._author_visibility(self.source, self.layer, self.space)
-                    or self.shared != playback_cache._shared_values(self.properties)
-                    or self.author_signature != _playback_source_guard.signature(self.layer)
-                    or self.line_options != _line_options(self.source, self.screen, self.area, self.space)):
-                raise RuntimeError('作者场景、材质或描边已变化')
+            self.check_author()
         if self.state == 'BUILDING':
             if _display(self.space, self.source) != self.expected_display or not self.canvas_valid():
                 raise RuntimeError('作者机位或显示设置已变化')
@@ -620,7 +681,7 @@ class _Session:
             target = self.restore_target()
             in_preview = window is not None and self.preview is not None and window.scene == self.preview
             if self.restore_frame is None:
-                self.restore_frame = _frame(self.preview) if in_preview else self.source_time
+                self.restore_frame = self.requested_time or (_frame(self.preview) if in_preview else self.source_time)
                 self.restore_view_layer = in_preview
                 if target is not None:
                     current_mode = target[-1].shading.type
@@ -628,17 +689,29 @@ class _Session:
                     if current_mode != proxy_mode:
                         self.restore_shading = current_mode
             if in_preview:
-                if restore_time:
+                # Playback owns the proxy clock only. A second author
+                # window or a seek may have taken over the original clock.
+                if (_shared_author(window, bpy.context.window_manager, self.source)
+                        or _frame(self.source) != self.source_time):
+                    self.restore_time_done = True
+                if restore_time and not self.restore_time_done:
                     playback_cache._stage_author_time(self.source, *self.restore_frame)
                 window.scene = self.source
-            if window is not None and window.scene == self.source:
-                if self.restore_view_layer and window.view_layer != self.layer:
-                    window.view_layer = self.layer
-                if restore_time and not self.restore_time_done:
-                    frame, subframe = self.restore_frame
+            owner_attached = window is not None and window.scene == self.source
+            if owner_attached and self.restore_view_layer and window.view_layer != self.layer:
+                window.view_layer = self.layer
+            if restore_time and not self.restore_time_done:
+                # An explicit scene switch is not a request to leave the
+                # author file parked on a sampler's intermediate frame. Never
+                # force another window off its own timeline to do this.
+                if owner_attached or not _shared_author(window, bpy.context.window_manager, self.source):
                     if _frame(self.source) != self.restore_frame:
-                        self.source.frame_set(frame, subframe=subframe)
-                    self.restore_time_done = True
+                        if owner_attached:
+                            frame, subframe = self.restore_frame
+                            self.source.frame_set(frame, subframe=subframe)
+                        else:
+                            playback_cache._stage_author_time(self.source, *self.restore_frame)
+                self.restore_time_done = True
             target = self.restore_target()
             if target is None:
                 self.author_restored = not self.original_space_exists()
@@ -652,25 +725,42 @@ class _Session:
 
     def remove_preview_data(self):
         wm = bpy.context.window_manager
-        if self.preview is not None and wm is not None and any(window.scene == self.preview for window in wm.windows):
-            return False
-        removed = True
-        for repository, field in ((bpy.data.scenes, 'preview'), (bpy.data.objects, 'preview_camera'),
-                                  (bpy.data.cameras, 'preview_camera_data')):
-            block = getattr(self, field)
-            if block is not None:
-                try:
-                    repository.remove(block)
-                except ReferenceError:
-                    pass
-                except Exception:
-                    traceback.print_exc()
-                    removed = False
-                    continue
-                setattr(self, field, None)
-        return removed
+        if self.preview is not None and wm is not None:
+            # Duplicating a window can also duplicate its temporary Scene
+            # reference. Never leave a preview attached across save_pre.
+            for window in tuple(wm.windows):
+                if window.scene == self.preview:
+                    window.scene = self.source
+                    window.view_layer = self.layer
+            if any(window.scene == self.preview for window in wm.windows):
+                raise RuntimeError('固定机位临时场景仍在使用中')
+        if self.preview is None:
+            return True
+        members = tuple(v for v in (self.preview_camera, self.preview_camera_data) if v is not None)
+        # A save can follow an edit before any draw or dependency notification.
+        # Never remove a linked camera (or the objects using its data) globally.
+        try:
+            preserve = (not playback_cache._stop_preview_playback(self.preview)
+                        or self.preview_changed() or playback_cache._preview_in_use(bpy.data, self.preview, members))
+        except (ReferenceError, RuntimeError, TypeError, ValueError, AttributeError):
+            preserve = True
+        if preserve:
+            try:
+                self.preview.name = 'Toon · 固定机位恢复'
+                self.reason = '预览内容已改变或仍被引用，已保留在 ' + self.preview.name
+            except (ReferenceError, RuntimeError, TypeError):
+                self.reason = '预览数据已改变，请检查场景列表'
+        else:
+            try:
+                bpy.data.batch_remove(ids=(self.preview, *members))
+            except (ReferenceError, RuntimeError, ValueError, TypeError):
+                traceback.print_exc()
+                return False
+        self.preview = self.preview_camera = self.preview_camera_data = None
+        return True
 
     def close(self, restore_time=True):
+        playback_cache._stop_preview_playback(self.preview)
         self.textures.clear()
         self.shader = self.quad = None
         restored, removed = False, False
@@ -701,16 +791,19 @@ def _finish_restores():
                 removed = job.remove_preview_data()
         except Exception:
             traceback.print_exc()
+            restored = removed = False
+        if restored and removed:
+            _pending_restores.pop(job, None)
+        elif not removed:
             failures += 1
             if failures >= 3:
                 _pending_restores.pop(job, None)
+                _last.update(state='INVALID', reason='临时预览未能完全释放，请检查场景列表')
             else:
                 _pending_restores[job] = restore_time, failures
-        else:
-            if restored and removed:
-                _pending_restores.pop(job, None)
-            elif failures:
-                _pending_restores[job] = restore_time, 0
+        elif failures:
+            # Waiting on an inactive editor is not a failed deletion.
+            _pending_restores[job] = restore_time, 0
     return .25 if _pending_restores else None
 
 
@@ -751,8 +844,10 @@ def close(restore_time=True):
         _stop_runtime()
     finally:
         if job is not None:
-            _last = dict(state='INVALID' if job.reason else 'IDLE', reason=job.reason)
-            job.close(restore_time=restore_time)
+            try:
+                job.close(restore_time=restore_time)
+            finally:
+                _last = dict(state='INVALID' if job.reason else 'IDLE', reason=job.reason)
 
 
 def note_line(context):
@@ -761,13 +856,23 @@ def note_line(context):
         job.line_drawn = context.scene.frame_current
 
 
-def line_changed(scene):
-    if _session is not None and not _session.mutating and _session.source == scene:
+def line_changed(scene, *, force=False):
+    job = _session
+    if job is not None and not job.mutating and job.source == scene:
+        try:
+            if not force and _line_options(scene, job.screen, job.area, job.space) == job.sampled_author[-1]:
+                return
+        except _SESSION_ERRORS:
+            pass
         retire('描边设置已变化')
 
 
 def _edited(job):
     if _session is job and not job.mutating:
+        if job.state == 'BUILDING':
+            # Queued RNA traffic from frame_set can arrive after mutation.
+            # The exact sampled values are checked before capture/advance.
+            return
         retire('作者姿态或材质属性已修改')
 
 
@@ -842,13 +947,19 @@ def _graph(scene, graph):
     if job is None or job.mutating or job.state == 'INVALID':
         return
     if any(_ptr(change.id.original) in job.watched for change in graph.updates):
-        if job.state != 'BUILDING' or scene != job.source:
-            retire('作者数据或材质已修改')
+        # Sampling and display mutations are synchronous and excluded above.
+        # The remaining graph deltas include geometry and node rewiring that
+        # have no reliable RNA edit notification.
+        retire('作者数据或材质已修改')
 
 
 @persistent
 def _before_file_event(*_):
-    close(restore_time=True)
+    try:
+        close(restore_time=True)
+    finally:
+        if _pending_restores:
+            _finish_restores()
 
 
 @persistent
@@ -866,6 +977,9 @@ def _frame_before(scene, *_):
     job = _session
     if job is not None and not job.mutating and job.state != 'INVALID':
         if scene == job.source:
+            # A deliberate author scrub supersedes the original restore
+            # point. Internal sampling and explicit cancel keep source_time.
+            job.requested_time = _frame(scene)
             retire('作者时间轴已变化')
         elif scene == job.preview and (scene.frame_subframe != 0 or scene.frame_current not in job.frames):
             job.missed_preview_frame = _frame(scene)
@@ -877,7 +991,8 @@ def _frame_after(scene, *_):
     job = _session
     if (job is None or job.mutating or job.state != 'INVALID' or job.preview != scene
             or job.missed_preview_frame != _frame(scene) or current_thread() is not main_thread()
-            or bpy.app.is_job_running('RENDER')):
+            or bpy.app.is_job_running('RENDER')
+            or (bpy.context.screen is not None and bpy.context.screen.is_animation_playing)):
         return
     # Evaluation of the empty playback scene has finished. Return its window
     # before the pending redraw; delete proxy IDs only in the service timer.
@@ -931,6 +1046,7 @@ class TOONVIEWPORT_OT_prepare_fixed_view(bpy.types.Operator):
                 line = getattr(scene, addon.PROP)
                 if line.enabled and line.display_mode != 'OVERLAY':
                     raise ValueError('固定机位需要原生底图叠加模式')
+            context.view_layer.update()
             _session = _Session(context, range(self.first, self.last+1))
             _subscribe(_session)
             _session.update_local_settings()
@@ -955,8 +1071,6 @@ class TOONVIEWPORT_OT_play_fixed_view(bpy.types.Operator):
 
     def execute(self, context):
         try:
-            if not _session.canvas_valid() or _display(_session.space, _session.source) != _session.expected_display:
-                raise ValueError('作者机位或显示设置已变化')
             _session.use_preview(context)
             return {'FINISHED'}
         except _SESSION_ERRORS as error:
@@ -980,6 +1094,8 @@ class TOONVIEWPORT_OT_exit_fixed_view_input(bpy.types.Operator):
         job = _session
         retire('已恢复实时视口')
         # Release the hotkey itself outside this keymap dispatch.
+        if not playback_cache._stop_preview_playback(job.preview):
+            return {'FINISHED'}
         try:
             job.restore_author()
         except _SESSION_ERRORS:
@@ -1067,6 +1183,11 @@ def unregister():
     try:
         close()
     finally:
+        if _pending_restores:
+            _finish_restores()
+            _pending_restores.clear()
+        if bpy.app.timers.is_registered(_finish_restores):
+            bpy.app.timers.unregister(_finish_restores)
         for collection, callback in reversed(_callbacks):
             if callback in collection:
                 collection.remove(callback)

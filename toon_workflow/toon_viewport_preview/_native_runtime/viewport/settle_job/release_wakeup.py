@@ -15,6 +15,7 @@ class Ticket:
     request: int
     reset_epoch: int
     deadline: float
+    worker: int | None = None
 
 
 @dataclass(slots=True)
@@ -36,7 +37,8 @@ class ReleaseWakeup:
 
     def arm(self, state, target, reset_epoch, deadline):
         identity = id(state)
-        ticket = Ticket(target, state.request, reset_epoch, deadline)
+        worker = state.phase_ticket if state.status == 'PREPARING' else None
+        ticket = Ticket(target, state.request, reset_epoch, deadline, worker)
         previous = self.pending.get(identity)
         if previous is not None and previous.ticket == ticket:
             self.counters['coalesced'] += 1
@@ -49,10 +51,17 @@ class ReleaseWakeup:
             if pending is None or pending.callback is not fire:
                 return None
             waiting = owner()
-            if waiting is None or waiting.request != ticket.request or waiting.status != 'WAITING':
+            phase = ticket.worker
+            if (waiting is None or waiting.request != ticket.request or
+                    (phase is None and waiting.status != 'WAITING') or
+                    (phase is not None and (waiting.status != 'PREPARING' or waiting.phase_ticket != phase))):
                 self.pending.pop(identity, None)
                 self.counters['dropped'] += 1
                 return None
+            # Let the scheduler advance even when an older cancelled request
+            # is ahead of this one. Do not repaint Blender to poll a Future.
+            if phase is not None and waiting._waiting_for_worker():
+                return .006
             remaining = ticket.deadline - self.clock()
             if remaining > 0.:
                 self.counters['early_dispatch'] += 1
@@ -66,12 +75,14 @@ class ReleaseWakeup:
             redraw()
             self.counters['fired'] += 1
             self.events.append(dict(request=ticket.request, deadline=ticket.deadline,
-                                    wake=now, lateness_ms=max(0., now - ticket.deadline) * 1000))
+                                    wake=now, worker=phase,
+                                    lateness_ms=0. if phase is not None else max(0., now - ticket.deadline) * 1000))
             return None
 
         self.pending[identity] = Pending(ticket, fire)
         try:
-            self.timers.register(fire, first_interval=max(0., deadline - self.clock()), persistent=False)
+            delay = .006 if worker is not None else max(0., deadline - self.clock())
+            self.timers.register(fire, first_interval=delay, persistent=False)
         except Exception:
             self.pending.pop(identity, None)
             raise
@@ -165,7 +176,15 @@ def install(viewport, *, delay_seconds=.04):
             return scheduled
         try:
             ready = stock_update(state, context, members)
-            deadline = settle_deadline(state, delay_seconds) if state.status == 'WAITING' else None
+            deadline = None
+            if state.status == 'WAITING':
+                deadline = settle_deadline(state, state._settle_delay(delay_seconds))
+            elif (state.status == 'PREPARING' and state.phase_ticket is not None
+                  and isinstance(state.work_progress,dict)
+                  and state.work_progress.get('stage')=='style-build-wait'):
+                # A job may have finished between its last poll and this
+                # line. Arm even in that case to avoid losing its redraw.
+                deadline = 0.
             if deadline is None:
                 wakeup.disarm(state)
             else:
@@ -180,6 +199,7 @@ def install(viewport, *, delay_seconds=.04):
         return stock_close(state)
 
     with ExitStack() as scope:
+        scope.enter_context(patch.object(state_type, '_worker_wakeup', True))
         scope.enter_context(patch.object(viewport, '_IDLE_SECONDS', delay_seconds))
         scope.enter_context(patch.object(state_type, 'update', update))
         scope.enter_context(patch.object(state_type, 'close', close))

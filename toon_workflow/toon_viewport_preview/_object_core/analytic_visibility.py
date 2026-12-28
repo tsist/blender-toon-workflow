@@ -8,6 +8,8 @@ The ORTHO adapter supplies view-space depth directly; the PERSP adapter supplies
 screen NDC plus a monotone affine function of reciprocal clip-w.
 """
 from fractions import Fraction
+from contextvars import ContextVar
+from contextlib import contextmanager
 import json
 import math
 import time
@@ -16,6 +18,19 @@ import numpy as np
 from .geometry import _NUMERIC_EPS, _camera_parameters, _require
 from .visibility import _screen_interval, _triangle_culling
 from .intervals import UnresolvedVisibility, union_intervals, _subtract_unioned, domain_envelope
+
+# No global tolerance. The renderer and analytic API retain strict interval
+# contracts, including on other workers while a live viewport is updating.
+_live_projection = ContextVar('toon_live_projection', default=False)
+
+
+@contextmanager
+def live_projection():
+    token = _live_projection.set(True)
+    try:
+        yield
+    finally:
+        _live_projection.reset(token)
 
 
 def _cross(a, b):
@@ -142,7 +157,9 @@ def _clip_positive(values0, values1, lo, hi, strict=False, unresolved=None):
                 raise UnresolvedVisibility('Positive clipping interval cannot be represented in float64')
             # A rounded endpoint on one plane is not proof that the final
             # clipped interval is unrepresentable. Replay all planes exactly.
-            unresolved[j] = True
+            # Live strict depth checks replay only a collapsed positive span.
+            if not strict or not _live_projection.get():
+                unresolved[j] = True
     new_lo = np.where(crossing & (f0 < 0), np.maximum(lo, root), lo)
     new_hi = np.where(crossing & (f1 < 0), np.minimum(hi, root), hi)
     bad_positive = np.zeros(len(f0), dtype=bool)
@@ -193,6 +210,8 @@ def _visible_back_intervals(g0, g1, lo, hi, domains, source_domain, visible, sta
             if span is None:
                 continue
             start, end = span
+            if _live_projection.get() and float(start) == float(end):
+                continue
             possible = np.flatnonzero(back & (hi >= float(start)) & (lo <= float(end)))
             covering = domain != source_domain
             for other in possible:
@@ -288,6 +307,11 @@ def _certify_front_coverage(index, ids, edge, interval, lo, hi, g0, g1, flo, fhi
                 flo[hit], fhi[hit] = rounded_start, rounded_end
                 ordinary[hit] = True
                 stats['recovered_collapsed_front_hits'] = stats.get('recovered_collapsed_front_hits', 0) + 1
+                continue
+            if _live_projection.get() and rounded_start == rounded_end:
+                # The exact replay certifies a contact that has a single
+                # representable screen parameter. It cannot cover a span.
+                stats['viewport_point_contacts'] = stats.get('viewport_point_contacts', 0) + 1
                 continue
             triangle = int(ids[hit])
             error = UnresolvedVisibility('Positive clipped front piece collapsed without certified coverage')

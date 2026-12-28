@@ -190,8 +190,7 @@ class CapturePrepare:
         width, height = key[2:4]
         if width <= 0 or height <= 0:
             return None
-        scale = min(1., 2048/max(width, height))
-        rw, rh = max(1, round(width*scale)), max(1, round(height*scale))
+        scale, rw, rh = self._addon._preview_dimensions(width, height)
         view = np.asarray(key[4], dtype=np.float64).reshape(4, 4)
         mvp = np.asarray(key[5], dtype=np.float64).reshape(4, 4)
         try:

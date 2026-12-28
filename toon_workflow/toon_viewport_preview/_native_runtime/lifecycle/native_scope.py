@@ -69,6 +69,25 @@ class NativeLibrary(ct.CDLL):
         self._pending_cleanup = None
         super().__init__(str(path), winmode=0x800)
 
+
+    def text_comparator(self):
+        if get_ident()!=self._owner:raise ScopeClosed('Text comparison on non-owner')
+        with self._condition:
+            self._admit(self._owner)
+            native=super().__getitem__('toon_text_match_53')
+            identical=ct.PYFUNCTYPE(ct.c_int,ct.c_void_p,ct.c_char_p,ct.c_size_t)(
+                ct.cast(native,ct.c_void_p).value)
+        def read_first(text,raw,line_type):
+            line=text.lines[0]
+            if type(line) is not line_type or line.id_data!=text:return -1
+            # No capture, future, sleep or allocation of additional Blender data.
+            # Only this one GIL-held function can see an RNA pointer.
+            return identical(line.as_pointer(),raw,len(raw))
+        def compare(text,raw,line_type):
+            if get_ident()!=self._owner or type(raw) is not bytes:return -1
+            return self._call('toon_text_match_53',read_first,(text,raw,line_type))
+        return compare
+
     def _admit(self, caller):
         if self._state == 'closed' or (self._state == 'quiesced' and caller != self._owner):
             raise ScopeClosed('The Toon native library scope has closed')

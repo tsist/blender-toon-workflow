@@ -132,16 +132,67 @@ class _AuthorRows:
                     self.output(index, group, slot, group.actuals_by_slot.get(slot), channel, kinds=by_slot[slot])
 
 
-def gather_author(router, membership, mesh, groups, wires, predicates, visibility, checkpoint):
+
+def _profile_key(groups, predicates):
+    # All fields consumed by _edge_profiles. Keep scalars typed: int 1
+    # cannot inherit certification of True. Non-plain records use baseline.
+    rows=[]
+    count=0
+    for group in groups:
+        record=group.edge_sources
+        if (type(record) is not dict or record.get('enabled') is not True or
+                type(record.get('group')) is not str or type(group.id) is not str or
+                type(group.object_partition) is not bool or type(group.actuals_by_slot) is not dict or
+                type(record.get('routes')) not in (list,tuple)):
+            return None
+        routes=record['routes']
+        count+=len(routes)+len(group.actuals_by_slot)
+        if count>128 or len(rows)>=16:
+            return None
+        aliases=tuple(group.actuals_by_slot.items())
+        if any(type(k) is not str or type(v) is not str for k,v in aliases):
+            return None
+        fields=[]
+        for rule in routes:
+            if type(rule) is not dict:
+                return None
+            values=(rule.get('category'),rule.get('channel'),rule.get('enabled'),
+                    rule.get('include_open'),rule.get('min_angle'),rule.get('max_angle'),rule.get('slot'))
+            if (type(values[0]) is not str or type(values[1]) is not str or type(values[2]) is not bool or
+                type(values[3]) not in (bool,type(None)) or type(values[6]) not in (str,type(None)) or
+                type(values[4]) not in (int,float,type(None)) or type(values[5]) not in (int,float,type(None))):
+                return None
+            if values[0]=='normal_angle':
+                fields.append((values,repr(values[4]),repr(values[5])))
+            else:
+                fields.append(values)
+        rows.append((group.id,record['group'],group.object_partition,aliases,tuple(fields)))
+    return (tuple(rows),predicates is not None,'object_parent' in (predicates or {}),
+            'object_open' in (predicates or {}))
+
+
+def _profiles(router,groups,predicates,owner):
+    # One entry, discarded with the detached frame. Validation precedes
+    # publication. Per-mesh membership and all output gates remain dynamic.
+    key=_profile_key(groups,predicates) if owner is not None else None
+    if key is not None and owner.profile is not None and key==owner.profile[0]:
+        return owner.profile[1]
+    profiles=router._edge_profiles(groups,predicates)
+    if key is not None:
+        owner.profile=key,profiles
+    return profiles
+
+
+def gather_author(router, membership, mesh, groups, wires, predicates, visibility, checkpoint, owner=None):
     data = _AuthorRows()
-    profiles = router._edge_profiles(groups, predicates)
+    profiles = _profiles(router,groups,predicates,owner)
     names = np.asarray(mesh.face_material_names)
     angles = predicates['normal_angle'].dtype.type if predicates is not None else float
     for index, group in enumerate(groups):
         if checkpoint is not None:
             checkpoint()
         whole, face = membership(mesh.name, names, group, mesh.selector_meta)
-        face = None if whole or not np.any(face) else np.ascontiguousarray(face, np.bool_)
+        face = None if whole or face is None or not np.any(face) else np.ascontiguousarray(face, np.bool_)
         start = len(data.rules)
         mode = LEGACY
         record = wires.get(group.id)
@@ -163,7 +214,7 @@ class Router:
     def __init__(self, pencil, dll, metrics, workers, request_token):
         router = pencil('source_routes')
         self.router, self.baseline = router, router.select_routes
-        self.membership = pencil('selector_bindings').face_membership
+        self.membership = pencil('selector_bindings').route_membership
         self.cancelled = pencil('phase_jobs').PhaseCancelled
         abi = dll.toon_author_route_abi
         abi.argtypes, abi.restype = [], ct.c_uint32
@@ -242,7 +293,8 @@ class Router:
         wire_groups, predicates, input_entry = self.prepared_inputs.validate(router, mesh, groups, wires, certificate)
         if predicates is not None and predicates['normal_angle'].dtype.itemsize not in (2, 4, 8):
             return fallback()
-        data = gather_author(router, self.membership, mesh, groups, wire_groups, predicates, visibility, checkpoint)
+        owner=self.prepared_inputs.profile_owner(mesh) if input_entry is not None and _selection_only.get() else None
+        data = gather_author(router, self.membership, mesh, groups, wire_groups, predicates, visibility, checkpoint, owner)
         if len(data.outputs) > 4096 or max(len(data.rules), len(data.indices)) > 8192:
             return fallback()
         if _selection_only.get() and not data.outputs:

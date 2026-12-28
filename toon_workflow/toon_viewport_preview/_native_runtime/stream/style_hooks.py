@@ -14,6 +14,29 @@ _F64 = ct.c_double
 _DEFAULT_ERRORS = dict(divide='warn', over='warn', under='ignore', invalid='warn')
 
 
+def _offscreen_parents(segments, clip, projection, width, height, padding):
+    """Convex homogeneous half-spaces with a transform roundoff guard."""
+    outside = np.zeros(len(segments), dtype=bool)
+    if not (0 <= padding <= 65536 and width > 0 and height > 0):
+        return outside
+    m = np.asarray(projection, np.float64)
+    rows = np.flatnonzero((clip[:,:,3] <= 0.).any(axis=1))
+    if not len(rows):
+        return outside
+    extent = np.max(np.abs(segments[rows]), axis=1)
+    if not np.isfinite(extent).all() or extent.max(initial=0.) > 1.e50:
+        return outside
+    bound = extent @ np.abs(m[:, :3]).T + np.abs(m[:, 3])
+    w = clip[rows, :, 3]
+    # The scalar fallback interpolates non-positive w in world space.
+    # Points outside the same plane remain outside under this interpolation.
+    for axis, k in enumerate((1.+2.*padding/width, 1.+2.*padding/height, 1.)):
+        tol = 1024 * np.finfo(float).eps * (1. + k * bound[:,3] + bound[:,axis])
+        for sign in (-1., 1.):
+            outside[rows] |= (k*w+sign*clip[rows,:,axis] < -tol[:,None]).all(axis=1)
+    return outside
+
+
 class _Input(ct.Structure):
     _fields_ = [(name, _PTR) for name in ('world', 'clip', 'phase', 'width_map', 'alpha_map', 'edge_extent',
                 'clip_extent', 'projection', 'knots', 'width_positions', 'widths', 'alpha_positions', 'alphas')]
@@ -155,12 +178,19 @@ def install(pencil, dll, stack, metrics, *, layer_stream=False, cancel_address=N
                 parents = fragments.pop('parents')
                 source_xy = fragments.pop('source_xy')
                 weights = fragments.pop('source_weights')
-                fragments['supports'] = supports[parents].astype(np.float32)
+                si=pencil('stream_index')
+                extra={name:value for name,value in (provenance or {}).items() if name not in fragments}
+                lanes=si.mapped(parents,count,dict(extra,supports=supports))
+                if lanes is None:
+                    fragments['supports'] = supports[parents].astype(np.float32)
+                else:
+                    fragments.update(lanes)
+                    fragments['supports']=fragments['supports'].astype(np.float32,copy=False)
                 fragments['alpha_source_ids'] = parents
                 fragments['alpha_references'] = strokes.source_alpha.columns.References(
                     registry,source_xy,alpha_map.copy(),weights,parameters.copy(),
                     np.full(count,alpha_scale,np.float64),np.full(count,code,np.int32))
-                if provenance is not None:
+                if lanes is None and provenance is not None:
                     fragments.update((name,values[parents]) for name,values in provenance.items()
                                      if name not in fragments)
                 self.stats['parents'] += count
@@ -207,19 +237,39 @@ def install(pencil, dll, stack, metrics, *, layer_stream=False, cancel_address=N
             return False
         return Native(pencil, dll)
 
+    from ..._object_core.analytic_visibility import _live_projection
+
     def steps(segments, parameters, width_map, alpha_map, brush, width_px, alpha_scale, supports, projection,
               width, height, *, provenance=None, dash_pattern=None, dash_arc=None, dash_budget=None,
               _native_routed=None, _parent_clip=None):
         if isinstance(_native_routed, Native) and len(segments):
             if dash_pattern is None:
                 strokes._validate_provenance(provenance, len(segments))
-                result, why = _native_routed.solid_route(segments, parameters, width_map, alpha_map, brush,
-                    width_px, alpha_scale, supports, projection, width, height, provenance, _parent_clip)
+                # The chain phase is complete now. A fully off-screen parent
+                # behind the eye must not send a whole brush to the slow path.
+                # Never trim a crossing or change a surviving source endpoint.
+                args = (segments, parameters, width_map, alpha_map, supports)
+                tags, clip, dropped = provenance, _parent_clip, 0
+                if (_live_projection.get() and clip is not None and np.any(clip[:,:,3] <= 0.)
+                        and segments.dtype == np.float64 and np.isfinite(clip).all()):
+                    cut = _offscreen_parents(segments, clip, projection, width, height,
+                                             brush.get('_projection_padding', 0.))
+                    cut &= ((parameters >= 0.) & (parameters <= 1.)).all(axis=1)
+                    cut &= (np.abs(width_map) <= 1.e6).all(axis=1)
+                    cut &= ((alpha_map >= 0.) & (alpha_map <= 1.)).all(axis=1)
+                    if np.any(cut) and not np.all(cut):
+                        keep = ~cut
+                        dropped = int(np.count_nonzero(cut))
+                        args = tuple(item[keep] for item in args)
+                        tags = None if tags is None else {key:value[keep] for key,value in tags.items()}
+                        clip = clip[keep]
+                result, why = _native_routed.solid_route(*args[:4], brush,
+                    width_px, alpha_scale, args[4], projection, width, height, tags, clip)
                 if result is not None:
                     fragments, outside = result
                     total = len(segments)
                     yield dict(stage='style', backend='cpp-route-stream', sources_done=total, sources_total=total,
-                               parent_candidates=total, parent_outside=outside, emitted_primitives=len(fragments['projected']))
+                               parent_candidates=total, parent_outside=outside+dropped, emitted_primitives=len(fragments['projected']))
                     return fragments
             else:
                 why = 'dash-author'

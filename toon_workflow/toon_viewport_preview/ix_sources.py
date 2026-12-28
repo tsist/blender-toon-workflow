@@ -46,7 +46,27 @@ def check_author(author):
               'Intersection curve author and numeric samples disagree')
 
 
-def records(document):
+def _draw_record(row):
+    """Copy only routed numeric brushes, after checking the entire archive.
+
+    Samples have already passed the flat finite-number array validator. Keep
+    draw data detached even from the plan's private copy of editor controls.
+    """
+    authors = {}
+    for route in row['routes'].values():
+        slot = route['slot']
+        if slot in authors:
+            continue
+        author = row['authors'][slot]
+        brush = author['brush']
+        numeric = {k: v.copy() if k in ('size_curve','alpha_curve') and type(v) is list
+                   else copy.deepcopy(v) for k,v in brush.items()}
+        authors[slot] = dict(actual=author['actual'],brush=numeric)
+    return dict(group=row['group'],enabled=row['enabled'],authors=authors,
+                routes=copy.deepcopy(row['routes']))
+
+
+def records(document, *, for_drawing=False, _clone=copy.deepcopy):
     request = document['request']
     if 'intersection_sources' not in request:
         return {}
@@ -75,7 +95,7 @@ def records(document):
             _need(type(route) is dict and set(route) == {'enabled', 'mode', 'slot'}
                   and type(route['enabled']) is bool and route['mode'] in ('DEFAULT', 'SPECIFIC')
                   and route['slot'] in authors, 'Invalid intersection channel route')
-        result[gid] = copy.deepcopy(row)
+        result[gid] = _draw_record(row) if for_drawing else _clone(row)
     return result
 
 

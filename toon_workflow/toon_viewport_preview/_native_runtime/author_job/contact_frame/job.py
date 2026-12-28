@@ -178,6 +178,7 @@ def install(pencil, dll, stack, metrics, *, cancel_address):
     adapter = worker.adapt_intersection_phase
     standard_project = adapter.__globals__['_project']
     running = ContextVar('toon_contact_frame_request', default=None)
+    stack.enter_context(patch.object(chain,'_ix_p_contact',running,create=True))
     source_rows = ContextVar('toon_contact_frame_rows', default=None)
     projection_supported = _host_projection_supported()
     metrics.update(contact_frame_phase_requests=0, contact_frame_support_tables=0,

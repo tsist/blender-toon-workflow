@@ -3,6 +3,7 @@
 
 import ctypes as ct
 from time import perf_counter
+from ..... import tape
 from unittest.mock import patch
 
 import numpy as np
@@ -100,9 +101,13 @@ def descriptor(obj,mapping,toward):
             return None
     # Use the existing NumPy camera-facing operation for equality at the
     # tangent threshold. The reducer consumes exactly those signed values.
-    facing = normals @ toward
-    face_facing = polygon_normals @ toward
-    face_valid = np.linalg.norm(polygon_normals,axis=1)>0.
+    axes = tape.normals(normals,polygon_normals,toward)
+    if axes is None:
+        facing = normals @ toward
+        face_facing = polygon_normals @ toward
+        face_valid = np.linalg.norm(polygon_normals,axis=1)>0.
+    else:
+        facing,face_facing,face_valid=axes
     columns = (vertices,mapping,original,loops,keys,counts,inverse,directions,
                valid,facing,face_facing,face_valid)
     native = _Mesh(*(col.ctypes.data for col in columns),len(vertices),len(mapping),len(original),
@@ -120,6 +125,11 @@ def install(pencil,dll,stack,metrics,*,workers=4,cancel_token=None,borrow_source
     submit = _bind(dll,'toon_object_source_columns',P,ct.POINTER(_Mesh),I,ct.POINTER(_Camera),P,ct.POINTER(I))
     read = _bind(dll,'toon_object_source_columns_view',ct.c_int,P,I,ct.POINTER(_View))
     close = _bind(dll,'toon_object_source_columns_close',None,P)
+    compiled=None
+    if tape.lib:
+        compiled=tuple(_bind(tape.lib,'toon_object_source_columns'+suffix,fn.restype,*fn.argtypes)
+                       for suffix,fn in zip(('','_view','_close'),(submit,read,close),strict=True))
+        stack.callback(tape.clear)
     borrower = None
     if borrow_sources:
         from ....object_job.frame_projection.source_borrow import SourceFrameBorrow
@@ -154,7 +164,14 @@ def install(pencil,dll,stack,metrics,*,workers=4,cancel_token=None,borrow_source
         metrics['source_frame_column_pack_seconds']+=perf_counter()-start
         status = I()
         started = perf_counter()
-        handle = submit(rows,len(rows),ct.byref(inputs),native_cancel_address(cancel_token),ct.byref(status))
+        use=compiled is not None and tape.object_scope.get() and not orthographic
+        push,fetch,release=compiled if use else (submit,read,close)
+        handle = push(rows,len(rows),ct.byref(inputs),native_cancel_address(cancel_token),ct.byref(status))
+        if not handle and use and status.value!=-1:
+            fetch,release=read,close
+            handle=submit(rows,len(rows),ct.byref(inputs),native_cancel_address(cancel_token),ct.byref(status))
+        elif handle and use:
+            tape.record()
         metrics['source_frame_column_native_seconds']+=perf_counter()-started
         if not handle:
             if status.value==-1:
@@ -174,7 +191,7 @@ def install(pencil,dll,stack,metrics,*,workers=4,cancel_token=None,borrow_source
                 if checkpoint is not None:
                     checkpoint()
                 got = _View()
-                if not read(handle,i,ct.byref(got)):
+                if not fetch(handle,i,ct.byref(got)):
                     return None
                 count = got.rows
                 stats = got.stats
@@ -231,10 +248,32 @@ def install(pencil,dll,stack,metrics,*,workers=4,cancel_token=None,borrow_source
             return stream._Rows(blocks),report,masks
         finally:
             if lease is None:
-                close(handle)
+                release(handle)
             # Returned blocks own their leases, including after DLL retirement.
             blocks = values = columns = lease = None
 
+
+    if compatible_projection and ct.sizeof(P)==8:
+        # The detached host matrix is often column-major. Check the actual
+        # independent 2x4 products for BOTH layouts before adapting the ABI.
+        try:
+            rng_ax=np.random.default_rng(417)
+            p_ax=rng_ax.uniform(-2.,2.,(509,2,4))
+            p_ax[:,:,3]=1.
+            p_ax[:2,:,:3]=np.array([0.,-0.,0.])
+            m_ax=rng_ax.uniform(-1.,1.,(4,4))
+            t_ax=p_ax[:,:,:,None]*m_ax.T
+            r_ax=(((t_ax[:,:,0]+t_ax[:,:,1])+t_ax[:,:,2])+t_ax[:,:,3]).tobytes()
+            passed_ax=all((p_ax@mat.T).tobytes()==r_ax for mat in (m_ax,m_ax.copy(order='F')))
+        except (MemoryError,FloatingPointError,ValueError):
+            passed_ax=False
+        def submit_ax(job):
+            op=getattr(dll,'toon_chords_ax',None)
+            if op is None:return False
+            op.argtypes=[P,P]
+            op.restype=ct.c_int
+            return op(ct.addressof(job),native_cancel_address(cancel_token))==1
+        if passed_ax:stack.enter_context(patch.object(stream,'_run_ax',submit_ax))
     previous_project = stream._project_columns
     previous_ortho = ortho._collect
 

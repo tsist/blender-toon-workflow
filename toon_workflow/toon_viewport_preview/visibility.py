@@ -129,11 +129,33 @@ bool boxHit(vec3 origin,vec3 direction,vec3 lo,vec3 hi,float limit){
             float a=(lo[axis]-origin[axis])/direction[axis];
             float b=(hi[axis]-origin[axis])/direction[axis];
             enter=max(enter,min(a,b));leave=min(leave,max(a,b));
+            #ifdef TOON_VIEWPORT_JOINT
+            // Outward slab tolerance only. Intersections still need an
+            // exact edge test and t strictly inside the segment.
+            if(enter-leave>4.768372e-7*max(abs(enter),abs(leave)))return false;
+            #else
             if(enter>leave)return false;
+            #endif
         }
     }
     return true;
 }
+#ifdef TOON_VIEWPORT_JOINT
+// Ray-space edge functions (Woop, Benthin and Wald, 2013). Evaluate a
+// shared vertex from its original coordinates on both faces. Rebuilding a
+// vertex from an edge relative to a different base loses this property.
+vec3 axialOrder(vec3 v, int axis) {
+    return axis==0 ? v.yzx : (axis==1 ? v.zxy : v);
+}
+float edgeSide(vec2 a, vec2 b) {
+    // Both windings must use the same products in opposite order. Do not
+    // let the driver contract only one product into a multiply-add.
+    precise float leftProduct=a.x*b.y;
+    precise float rightProduct=a.y*b.x;
+    precise float side=leftProduct-rightProduct;
+    return side;
+}
+#endif
 int lineState(vec2 center,vec3 point,vec2 support){
     if(nodeCount==0)return 1;
     vec2 ndc=center/size*2.0-1.0;
@@ -151,6 +173,12 @@ int lineState(vec2 center,vec3 point,vec2 support){
     vec3 origin=point-direction*distance;
     // Small world-space rounding envelope, independent of triangle slope.
     float limit=distance-1e-6*max(1.0,length(point-origin));
+#ifdef TOON_VIEWPORT_JOINT
+    vec3 av=abs(direction);
+    int dominant=av.x>av.y ? (av.x>av.z ? 0 : 2) : (av.y>av.z ? 1 : 2);
+    vec3 dir= axialOrder(direction,dominant);
+    vec2 skew=dir.xy/dir.z;
+#endif
     bool blocked=false;
     int stack[32];int count=1;stack[0]=0;
     while(count>0){
@@ -168,6 +196,21 @@ int lineState(vec2 center,vec3 point,vec2 support){
                 vec3 a=first.xyz;
                 vec3 e1=tableValue(triangleWorld,triangle*3+1).xyz-a;
                 vec3 e2=tableValue(triangleWorld,triangle*3+2).xyz-a;
+#ifdef TOON_VIEWPORT_JOINT
+                vec3 x0=axialOrder(a-origin,dominant);
+                vec3 x1=axialOrder(tableValue(triangleWorld,triangle*3+1).xyz-origin,dominant);
+                vec3 x2=axialOrder(tableValue(triangleWorld,triangle*3+2).xyz-origin,dominant);
+                precise vec2 v0=x0.xy-skew*x0.z;
+                precise vec2 v1=x1.xy-skew*x1.z;
+                precise vec2 v2=x2.xy-skew*x2.z;
+                float e0w=edgeSide(v1,v2);
+                float e1w=edgeSide(v2,v0);
+                float e2w=edgeSide(v0,v1);
+                if(min(min(e0w,e1w),e2w)<0.0 && max(max(e0w,e1w),e2w)>0.0)continue;
+                float det=(e0w+e1w+e2w)*dir.z;
+                if(abs(det)<1e-20)continue;
+                float t=(e0w*x0.z+e1w*x1.z+e2w*x2.z)/det;
+#else
                 vec3 p=cross(direction,e2);float det=dot(e1,p);
                 if(abs(det)<1e-20)continue;
                 vec3 offset=origin-a;float u=dot(offset,p)/det;
@@ -175,10 +218,18 @@ int lineState(vec2 center,vec3 point,vec2 support){
                 vec3 q=cross(offset,e1);float v=dot(direction,q)/det;
                 if(v<0.0 || u+v>1.0)continue;
                 float t=dot(e2,q)/det;
+#endif
                 if(t>=0.0 && t<limit){
                     // Without a policy table every accepted hit is an ordinary occluder.
                     if(alphaPolicy<0.0)return 0;
+#ifdef TOON_VIEWPORT_JOINT
+                    int policyId=int(alphaPolicy)+int(first.w);
+                    vec4 packedPolicy=tableValue(lineFunctionPolicies,policyId>>5);
+                    int flags=int(packedPolicy[(policyId>>3)&3])>>((policyId&7)*2);
+                    vec2 policy=vec2(float(flags&1),float((flags>>1)&1));
+#else
                     vec4 policy=tableValue(lineFunctionPolicies,int(alphaPolicy)+int(first.w));
+#endif
                     if(policy.y>0.5)return 2;
                     if(policy.x<0.5)blocked=true;
                 }

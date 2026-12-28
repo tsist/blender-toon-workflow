@@ -19,7 +19,7 @@ from bpy.props import (BoolProperty, EnumProperty, FloatProperty, FloatVectorPro
 
 from . import _candidate_runtime
 from .geometry import Geometry, project_segments
-from .drawing import Renderer
+from .drawing import Renderer, _LiveLayers
 from .brush_engine import compact_raster_enabled
 from .style import compile_preset
 from .strokes import build_layers_steps
@@ -31,7 +31,7 @@ from . import parameter_animation, parameter_animation_ui
 from . import viewport_scope, playback_cache, playback_view, playback_ui, fixed_camera_playback
 from . import dash_ui, dash_controls
 from .phase_jobs import LatestPhaseJobs, PhaseCancelled
-from .width_reuse import Completed, carry_spatial_results, equal_capture_steps
+from .width_reuse import Completed, WidthGuard, carry_spatial_results, equal_capture_steps
 from .resident_parent.owner import close_geometry as _close_object_parent
 from .resident_parent.owner import enabled as _object_parent_gpu_enabled
 from .output import save_image_new
@@ -52,6 +52,7 @@ _errors = {}
 _capture_failures = []
 _recent_updates = []
 _style_cache={}
+_style_sources={}
 _phase_jobs=None
 _chain_input_cache={}
 _output_jobs={}
@@ -73,9 +74,25 @@ _NAVIGATION_MODALS=frozenset({
 })
 
 
+def _preview_dimensions(width, height):
+    """One pixel grid for live classification, early projection and display.
+
+    Keep the old square allocation ceiling (2048 squared). A wide viewport
+    can use the whole budget instead of losing resolution to its long edge.
+    Export jobs use their own requested resolution.
+    """
+    width, height = max(1, width), max(1, height)
+    budget = 2048 ** 2
+    scale = min(1., 4096/max(width, height), (budget/(width*height))**.5)
+    rw, rh = max(1, round(width*scale)), max(1, round(height*scale))
+    if rw*rh > budget:
+        rw, rh = max(1, int(width*scale)), max(1, int(height*scale))
+    return scale, rw, rh
+
+
 def _navigation_active(window):
-    # This public collection is window-wide. Also suspend other previews in
-    # that window rather than starting expensive work during its interaction.
+    # Modal operators are window-wide. Defer new work during a drag, but
+    # never demote a finished view whose own draw key has not changed.
     return window.screen.is_animation_playing or any(op.bl_idname in _NAVIGATION_MODALS or
                op.bl_idname.startswith(('VIEW3D_OT_ndof_','TRANSFORM_OT_'))
                for op in window.modal_operators)
@@ -115,6 +132,7 @@ def _redraw():
 
 def _touch(self, context):
     fixed_camera_playback.line_changed(self.id_data)
+    playback_cache.line_changed(self.id_data)
     _errors.clear()
     _redraw()
 
@@ -172,11 +190,11 @@ def _chain_inputs(scene,plan):
     if not raw:return None
     pointer=scene.as_pointer();key=(id(plan),settings.preset_revision,raw)
     cached=_chain_input_cache.get(pointer)
-    if cached is not None and cached[0]==key:return cached[1]
+    if cached is not None and cached[0]==key and cached[2] is plan:return cached[1]
     bindings,controls=chain_ui.read_controls(scene)
     result=(bindings,controls) if controls is not None and any(
         row['boundary_enabled'] or row['intersection_enabled'] for row in controls['brushes'].values()) else None
-    _chain_input_cache[pointer]=(key,result)
+    _chain_input_cache[pointer]=(key,result,plan)
     return result
 
 
@@ -210,6 +228,8 @@ def _style_mode_changed(self,context):
 
 
 def _map_amounts(scene,plan,*,evaluated_scene=None):
+    if plan is not None and '_motion_author' in plan:
+        plan=plan['_motion_author']
     static=map_amount_ui._settings_copy(scene,plan)
     if not any(item.enabled for item in getattr(scene,PROP).amount_tracks):return static
     bindings=chain_ui._recover(scene,plan)
@@ -373,7 +393,356 @@ def _viewport_parent_worker():
     return None
 
 
+def _preview_profiles(plan):
+    from ..toon_workflow_addon.joint_line_adapter import raster_profiles
+    try:
+        return raster_profiles(plan)
+    except ValueError:
+        # Interactive brush editing may temporarily invalidate a saved
+        # profile (e.g. a stretched tip). Preserve the brush's own caps.
+        return {}
+
+
+def _live_ink_mode(layer,geometry=None):
+    from ..toon_workflow_addon import pixel_coverage
+    bits = layer.get('category_bits')
+    if ((layer.get('coverage_profile') != pixel_coverage.PROFILE and not layer.get('_live_long_dash')) or
+            bits is None or not len(bits) or layer.get('samples_per_axis',1) != 1 or
+            ('brush_effect_author' in layer and
+             layer.get('brush_effect_layout') != 'reduction3.v1')):
+        return 0
+    source = int(np.bitwise_or.reduce(bits))
+    # Outline, object, intersection and smoothing are generated.
+    # Explicit selection and other author routes keep their caps.
+    if source and source<8 and bits.min()>0:
+        return 1
+    automatic = (bits>0) & (bits<=15)
+    if source&8:
+        # A marked sharp edge and a transition caused by a flat face
+        # share a route but not provenance. Keep hand-placed marks.
+        smooth=(bits&8)!=0
+        automatic[smooth]=False
+        if geometry is not None:
+            meshes=layer['source_mesh_indices']
+            ids=layer['source_indices']
+            for mi in np.unique(meshes[smooth]):
+                if not 0<=mi<len(geometry.meshes):continue
+                explicit=getattr(geometry.meshes[int(mi)],'explicit_sharp',None)
+                if explicit is None:continue
+                rows=np.flatnonzero(smooth & (meshes==mi) & (ids>=0) & (ids<len(explicit)))
+                automatic[rows]=(bits[rows]<=15) & ~explicit[ids[rows]]
+    if np.all(automatic):
+        return 1
+    if np.any(automatic):
+        layer['_live_auto'] = automatic
+        return 3
+    return 0
+
+def edge_table(layers,geometry):
+    """Per-frame compact IDs. Only the same visible automatic brush can link.
+
+    Neighbours are edge IDs at vertices of valence 2 in this projection.
+    An intervening edge that lost the depth test can bridge one link only
+    when a real projected segment midpoint is close to the two samples.
+    """
+    import numpy as np
+    tables=[np.zeros((1,4),np.float32)]
+    base=1
+    for layer in layers:
+        layer.pop('_detail_id',None)
+        if (layer.get('_live_filter')!=1 or layer.get('visibility')!='VISIBLE'
+            or layer.get('_live_long_dash',False)
+            or layer.get('samples_per_axis',1)!=1 or layer.get('post_filter_sigma',0.)
+            or not all(k in layer for k in ('category_bits','source_indices','source_mesh_indices'))):
+            continue
+        mesh_ids=layer['source_mesh_indices']
+        indices=layer['source_indices']
+        eligible=np.flatnonzero((layer['category_bits']==8)&(mesh_ids>=0)&(indices>=0))
+        if not len(eligible):continue
+        for mesh_id in np.unique(mesh_ids[eligible]):
+            if mesh_id>=len(geometry.meshes):continue
+            mesh=geometry.meshes[int(mesh_id)]
+            sharp=getattr(mesh,'explicit_sharp',None)
+            if sharp is None:continue
+            rows=eligible[mesh_ids[eligible]==mesh_id]
+            rows=rows[indices[rows]<min(len(mesh.edges),len(sharp))]
+            rows=rows[~np.asarray(sharp,dtype=bool)[indices[rows]]]
+            if len(rows)<4:continue
+            ids,first,inv=np.unique(indices[rows],return_index=True,return_inverse=True)
+            n=len(ids)
+            # Row plus an 8-bit alpha fits exactly in one float32 sample.
+            # Drop an oversized group intact rather than aliasing two IDs.
+            if n<4 or base+n>65536:continue
+            ends=np.asarray(mesh.edges)[ids].astype(np.int64,copy=False)
+            if np.any(ends<0) or np.any(ends[:,0]==ends[:,1]):continue
+            vertices=ends.ravel()
+            order=np.argsort(vertices,kind='stable')
+            sorted_ids=vertices[order]
+            same=sorted_ids[1:]==sorted_ids[:-1]
+            distinct=same.copy()
+            distinct[:-1]&=~same[1:]
+            distinct[1:]&=~same[:-1]
+            left,right=order[:-1][distinct],order[1:][distinct]
+            near=np.zeros(2*n,np.int32)
+            near[left]=base+right//2
+            near[right]=base+left//2
+            table=np.zeros((n,4),np.float32)
+            table[:,:2]=near.reshape(-1,2)
+            # An actual clipped segment, never the centre of a disjoint bbox.
+            table[:,2:]=np.asarray(layer['projected'])[rows[first],:,:2].mean(axis=1)
+            if not np.isfinite(table).all():continue
+            if '_detail_id' not in layer:
+                layer['_detail_id']=np.zeros(len(indices),np.float32)
+            layer['_detail_id'][rows]=base+inv.ravel()
+            tables.append(table)
+            base+=n
+    return np.concatenate(tables)
+
+
+def _live_renderer():
+    from ..toon_workflow_addon import pixel_coverage
+    class LiveRenderer(pixel_coverage.renderer_class(Renderer)):
+        live_strokes = True
+        # Reuse the pad of the interval texel. One layer can contain both
+        # automatic boundaries and artist-defined ink. Keep their provenance
+        # all the way through the depth/maximum-alpha test.
+        line_fields = (('VEC4','intervalClip'), ('VEC4','intervalBounds'))
+
+        def build_line_shader(self, inputs, constants, vertex, fragment, interface, samplers, **options):
+            marker = 'vec2 d=last.xy-first.xy;float l=length(d);'
+            if vertex.count(marker)!=1:
+                raise ValueError('Unexpected live stroke vertex input')
+            # Mixed layers use the same record atlas and visibility shader
+            # twice. Each fragment belongs to exactly one depth competition.
+            # Cull the other category before brush expansion/rasterization.
+            vertex=vertex.replace(marker, """
+                if(inkSelection!=0 && (intervalClip.z>0.5)!=(inkSelection==1)){
+                    gl_Position=vec4(2.,2.,2.,1.);return;
+                }
+                """+marker)
+            return super().build_line_shader(inputs,[*constants,('INT','inkSelection')],vertex,fragment,
+                                             interface,samplers,**options)
+
+        def _draw_batch(self, shader, layer, first, end):
+            import gpu
+            mixed=layer.get('_live_filter')==3
+            shader.uniform_int('inkSelection',int(mixed))
+            self.stroke_quad.draw_instanced(shader,instance_count=end-first)
+            if not mixed:
+                return
+            if first==0:
+                stamp=self.width,self.height,self.color_format
+                if getattr(self,'pen_stamp',None)!=stamp:
+                    self.pen_fb=self.pen_color=self.pen_depth=None
+                    self.pen_color=gpu.types.GPUTexture(stamp[:2],format=self.color_format)
+                    self.pen_depth=gpu.types.GPUTexture(stamp[:2],format='DEPTH_COMPONENT32F')
+                    self.pen_fb=gpu.types.GPUFrameBuffer(color_slots=(self.pen_color,),depth_slot=self.pen_depth)
+                    self._detail_pen_fb=gpu.types.GPUFrameBuffer(
+                        color_slots=(self.pen_color,self._detail_map),depth_slot=self.pen_depth)
+                    self.pen_stamp=stamp
+            with self.pen_fb.bind():
+                gpu.state.viewport_set(0,0,self.width,self.height)
+                if first==0:
+                    self.pen_fb.clear(color=(0,0,0,0),depth=1)
+                if not layer['_live_auto'][first:end].all():
+                    with self._detail_pen_fb.bind():
+                        gpu.state.viewport_set(0,0,self.width,self.height)
+                        shader.uniform_int('inkSelection',2)
+                        self.stroke_quad.draw_instanced(shader,instance_count=end-first)
+
+        def extra_columns(self, layer, first, end):
+            flags = np.zeros((end-first,4), np.float32)
+            flags[:,:2] = layer['_toon_interval_clip'][first:end]
+            if layer['_live_filter'] == 3:
+                flags[:,2] = layer['_live_auto'][first:end]
+            if '_detail_id' in layer:
+                flags[:,3]=layer['_detail_id'][first:end]
+            return flags, layer['_toon_interval_bounds'][first:end]
+
+        _ink_mode = staticmethod(_live_ink_mode)
+
+        def _ink_draw(self,source,pen,mode,auto=None):
+            from .drawing import _island_shader
+            detail=getattr(self,'_detail_enabled',False)
+            cache_name='detail_blend' if detail else 'ink_blend'
+            if not hasattr(self,cache_name):
+                setattr(self,cache_name,_island_shader(detail=detail))
+            shader,screen=getattr(self,cache_name)
+            shader.bind()
+            shader.uniform_int('sourceMode',mode)
+            if detail:
+                shader.uniform_sampler('detailMap',self._detail_map)
+                shader.uniform_sampler('detailTable',self._detail_table)
+            shader.uniform_sampler('inkImage',source)
+            shader.uniform_sampler('penImage',pen)
+            shader.uniform_sampler('autoImage',auto if auto is not None else source)
+            screen.draw(shader)
+
+        def _start_ink(self, selected, width, height):
+            # Keep normal layer order, but measure connected support over
+            # all brushes of a Line and visibility channel together.
+            import gpu
+            modes=[l['_live_filter'] for l,_ in selected if len(l['projected'])]
+            self.combine_ink=len(modes)>1 and any(modes)
+            self.combine_pen=self.combine_ink and any(m!=1 for m in modes)
+            if getattr(self,'ledger_pending',False):
+                stamp=width,height,self.color_format
+                if getattr(self,'ledger_stamp',None)!=stamp:
+                    self.ledger_fb=self.ledger_color=None
+                    self.ledger_color=gpu.types.GPUTexture((width,height),format=self.color_format)
+                    self.ledger_fb=gpu.types.GPUFrameBuffer(color_slots=(self.ledger_color,))
+                    self.ledger_stamp=stamp
+                with self.ledger_fb.bind():
+                    gpu.state.viewport_set(0,0,width,height)
+                    self.ledger_fb.clear(color=(0,0,0,0))
+                self.ledger_pending=False
+            if self.combine_pen:
+                stamp=width,height,self.color_format,3 in modes
+                if getattr(self,'author_stamp',None)!=stamp:
+                    self.author_fb=self.author_color=None
+                    self.author_color=gpu.types.GPUTexture((width,height),format=self.color_format)
+                    self.author_fb=gpu.types.GPUFrameBuffer(color_slots=(self.author_color,))
+                    self.auto_fb=self.auto_color=None
+                    component='R32F' if self.color_format=='RGBA32F' else 'R16F'
+                    if 3 in modes:component='RG'+component[1:]
+                    self.auto_color=gpu.types.GPUTexture((width,height),format=component)
+                    self.auto_fb=gpu.types.GPUFrameBuffer(color_slots=(self.auto_color,))
+                    self.author_stamp=stamp
+                with self.auto_fb.bind():
+                    gpu.state.viewport_set(0,0,width,height)
+                    self.auto_fb.clear(color=(0,0,0,0))
+                with self.author_fb.bind():
+                    gpu.state.viewport_set(0,0,width,height)
+                    self.author_fb.clear(color=(0,0,0,0))
+
+        def _blend_ink(self, layer, coverage, texture, width, height):
+            import gpu
+            mode=layer['_live_filter']
+            if mode!=1 and getattr(self,'ledger_needed',False):
+                with self.ledger_fb.bind():
+                    gpu.state.viewport_set(0,0,width,height)
+                    self._display_texture(self.pen_color if mode==3 else texture,width,height)
+            if self.combine_pen and mode!=0:
+                with self.auto_fb.bind():
+                    gpu.state.viewport_set(0,0,width,height)
+                    self._ink_draw(texture,self.pen_color if mode==3 else texture,7 if mode==3 else 6)
+            if not self.combine_ink:
+                if mode==0:
+                    return self._display_texture(texture,width,height)
+                return self._ink_draw(texture,self.pen_color if mode==3 else texture,mode)
+            if mode==3:
+                self._ink_draw(texture,self.pen_color,2)
+            else:
+                self._display_texture(texture,width,height)
+            if mode!=1:
+                with self.author_fb.bind():
+                    gpu.state.viewport_set(0,0,width,height)
+                    self._display_texture(self.pen_color if mode==3 else texture,width,height)
+
+        def _channel_ink(self,width,height):
+            import gpu
+            if not self.combine_ink:
+                return self.channel_color
+            # The last layer is consumed. Reuse its target as the resolve
+            # buffer, keeping both Gaussian scratch images available.
+            with self.layer_fb.bind():
+                gpu.state.viewport_set(0,0,width,height)
+                gpu.state.blend_set('NONE')
+                gpu.state.depth_mask_set(False)
+                gpu.state.depth_test_set('NONE')
+                self._ink_draw(self.channel_color,self.author_color if self.combine_pen else self.channel_color,
+                               4 if self.combine_pen else 1,self.auto_color if self.combine_pen else None)
+            return self.layer_color
+
+        def render_steps(self,*args,**kwargs):
+            yield from super().render_steps(*args,**kwargs)
+            if getattr(self,'whole_ink',False):
+                self._resolve_stack()
+
+        def _resolve_stack(self):
+            import gpu
+            from .drawing import _gpu_state
+            # Reuse the drained channel target. Never read and write the
+            # same attachment or edit the previously published view.
+            with _gpu_state(self.width,self.height),self.channel_fb.bind():
+                gpu.state.viewport_set(0,0,self.width,self.height)
+                gpu.state.blend_set('NONE')
+                gpu.state.depth_mask_set(False)
+                gpu.state.depth_test_set('NONE')
+                if self.ledger_needed:
+                    self._ink_draw(self.color,self.ledger_color,5)
+                else:
+                    self._ink_draw(self.color,self.color,-1)
+            self.color,self.channel_color=self.channel_color,self.color
+            self.line_fb,self.channel_fb=self.channel_fb,self.line_fb
+
+        def prepare_line_layers(self, geometry, layers):
+            # Already measured on the worker before the GPU brush conversion.
+            layers = Renderer.prepare_line_layers(self, geometry, layers)
+            pen=getattr(self,'basic_pen',None)
+            if pen is not None:
+                layers=pixel_coverage.interval_layers(geometry,layers)
+                if len(layers)!=1 or len(layers[0]['world'])!=len(pen):
+                    raise ValueError('Basic line provenance differs from projection')
+                layer=layers[0]
+                layer['_live_filter']=0 if pen.all() else 3 if pen.any() else 1
+                if layer['_live_filter']==3:
+                    layer['_live_auto']=~pen
+            elif not isinstance(layers, _LiveLayers):
+                for layer in layers:
+                    layer['_live_filter'] = self._ink_mode(layer,geometry)
+            # Stacked automatic channels can introduce new local maxima at
+            # their crossings. Test support after compositing all of them.
+            # Preserve hand-drawn and deliberately short dashes separately.
+            # First resolve each Line independently, so two unrelated
+            # fragments cannot validate one another. Do not let a culled
+            # (empty) artist slot disable the final resolve.
+            visible = [layer for layer in layers if len(layer['projected'])]
+            self.whole_ink=(os.environ.get('TOON_VIEWPORT_WHOLE_INK')!='0'
+                and len({(l.get('line_id'),l['visibility']) for l in visible})>1
+                and any(l['_live_filter']!=0 for l in visible)
+                and all(l.get('post_filter_sigma',0.)==0. for l in visible))
+            self.ledger_pending=self.ledger_needed=(self.whole_ink and any(l['_live_filter']!=1 for l in visible))
+            import gpu
+            from .drawing import _gpu_state,_opening_kernel
+            self._detail_enabled=False
+            table=edge_table(visible,geometry)
+            self._detail_table=self._alpha_texture(table) if len(table)>1 else None
+            stamp=(self.width,self.height,self.color_format)
+            if getattr(self,'_detail_stamp',None)!=stamp:
+                self._detail_pen_fb=self.pen_stamp=None
+                self._detail_map=gpu.types.GPUTexture(stamp[:2],format='R32F')
+                self._detail_map.filter_mode(False)
+                self._detail_fb=gpu.types.GPUFrameBuffer(
+                    color_slots=(self.layer_color,self._detail_map),depth_slot=self.layer_depth)
+                self._detail_stamp=stamp
+            if self._detail_table is not None and 'detailProof' in _opening_kernel(detail=True):
+                with _gpu_state(self.width,self.height), self._detail_fb.bind():
+                    gpu.state.viewport_set(0,0,self.width,self.height)
+                    self._detail_fb.clear(color=(0,0,0,0))
+                self._detail_enabled=True
+            return layers
+    return LiveRenderer()
+
+
 class State:
+    _worker_wakeup = False
+    _burst = False
+
+    def _settle_delay(self, default):
+        # Native gestures already suspend the worker until button-up.
+        # Keep the full quiet window for wheel / trackpad bursts only.
+        if self.navigation_release.tracking:
+            return 0.
+        return default if self._burst else min(default, .012)
+
+    def _waiting_for_worker(self):
+        return (self._worker_wakeup and self.status=='PREPARING'
+                and self.phase_ticket is not None and _phase_jobs is not None
+                and isinstance(self.work_progress,dict)
+                and self.work_progress.get('stage')=='style-build-wait'
+                and _phase_jobs.waiting(self.phase_owner, self.phase_ticket))
+
     def __init__(self, context):
         from .navigation_release import NavigationRelease
         self.navigation_release = NavigationRelease()
@@ -399,16 +768,93 @@ class State:
         self.motion=None
         self.motion_key=None
         self.motion_generation=0
+        self._motion_equivalent = None
         self.motion_error=None
         self.last_presentation = None
         self.contour_first = False
         self.completed_width_input=None
         self.width_reuse_candidate=None
         self.width_reuse_key=None
+        self.width_guard=None
         self.width_reuse=False
         self.capture_attempt_seconds=None
+        self._forget_views()
+
+    def _forget_views(self):
+        self._published = self._previous = None
+
+    def _view_stamp(self):
+        # Per state (window, region, scene and layer), never a rounded
+        # camera key. Replacing a capture also clears both tags.
+        return (_reset_epoch, id(self.geometry), id(self.effective_plan), self.key)
+
+    def _begin_image(self, width, height):
+        # Move the last completed image out of the target before its first
+        # write. A cancelled draw can never be marked ready. At most one
+        # extra RGBA16F image, with no copy, readback or work on a miss
+        # beyond the first allocation.
+        meta, self._published = self._published, None
+        if meta is None:
+            return
+        r = self.renderer
+        if ((r.width, r.height) != (width, height) or r.color_format != 'RGBA16F' or
+                width * height * 8 > 32 * 1024**2 or r.color is None or r.line_fb is None):
+            self._previous = None
+            return
+        if self._previous is not None:
+            _, texture, framebuffer = self._previous
+        else:
+            import gpu
+            try:
+                texture = gpu.types.GPUTexture((width, height), format='RGBA16F')
+                framebuffer = gpu.types.GPUFrameBuffer(color_slots=(texture,))
+            except (RuntimeError, MemoryError, ValueError):
+                return
+        self._previous = meta, r.color, r.line_fb
+        r.color, r.line_fb = texture, framebuffer
+
+    def _restore_view(self, context):
+        if self._published is None and self._previous is None:
+            return False
+        stamp = self._view_stamp()
+        current = self._published
+        saved = self._previous and self._previous[0]
+        if current is not None and current[0] == stamp:
+            chosen = current
+        elif saved is not None and saved[0] == stamp:
+            chosen = saved
+        else:
+            return False
+        if (self.geometry is None or self.geometry_epoch != self.key[0] or
+                self.geometry_members != self.key[1] or not self.geometry.matches(context) or
+                self.geometry_preparation is not None or self.renderer is None):
+            self._forget_views()
+            return False
+        r = self.renderer
+        self.cancel_view_work()
+        self.discard_width_reuse()
+        if chosen is not current:
+            _, texture, framebuffer = self._previous
+            self._previous = current, r.color, r.line_fb
+            r.color, r.line_fb = texture, framebuffer
+            self._published = chosen
+        prior = chosen[1]
+        r.alpha_report = prior['source_alpha']
+        self.generation += 1
+        self.refined, self.error, self.status = True, None, 'READY'
+        self.width_reuse = False
+        elapsed = time.perf_counter() - self.change_time
+        self.metrics = dict(prior, generation=self.generation, request=self.request,
+            view_reuse=True, width_reuse=False, capture_attempt_seconds=None, capture_seconds=0.,
+            classify_seconds=0., update_seconds=0., work_max_step_seconds=0.,
+            preparation_max_step_seconds=0., work_wall_seconds=elapsed, settled_seconds=elapsed)
+        self.history.append(self.metrics.copy())
+        self.history = self.history[-32:]
+        context.area.tag_redraw()
+        return True
 
     def discard_width_reuse(self):
+        self.width_guard=None
         self.completed_width_input=None
         self.width_reuse_candidate=None
 
@@ -434,6 +880,7 @@ class State:
         self.geometry_request=None
 
     def _replace_geometry(self, geometry):
+        self._forget_views()
         if _capture_prepare is not None:
             from ._native_runtime.viewport.capture_prepare import retire_geometry
             retire_geometry(_capture_prepare, self.geometry)
@@ -471,6 +918,18 @@ class State:
         cache = playback_cache.owner(context.scene)
         return cache is None or cache.state != 'BUILDING'
 
+    def _motion_epoch(self, epoch):
+        # A different geometry/undo/frame epoch can never hit this alias.
+        proof = self._motion_equivalent
+        return proof[1] if proof is not None and proof[0] == epoch else epoch
+
+    def _crossing_geometry(self,source_epoch,members,replay):
+        if (replay is None and self.geometry is not None and self.key is not None
+                and self._motion_epoch(self.geometry_epoch)==source_epoch
+                and self.geometry_members==self.key[1] and self.geometry_members[0]==members):
+            return self.geometry
+        return None
+
     def display_interactive(self,context,members,settings,background,*,replay=None,mode=None):
         # The full per-brush pass still owns capture/export and the settled frame.
         # Navigation can publish only a contour drawn from current evaluated meshes.
@@ -478,18 +937,27 @@ class State:
         if self.motion_error is not None:
             return
         try:
-            if self.motion is None:
+            cold = self.motion is None
+            if cold:
                 from .motion_preview import MotionPreview
                 self.motion=MotionPreview()
             mode=mode if mode is not None else settings.display_mode
-            self.motion.draw(context,members,_geometry_epoch(context.scene),settings,mode,background,
+            source_epoch = _geometry_epoch(context.scene)
+            if replay is None:
+                source_epoch = self._motion_epoch(source_epoch)
+            crossing_geometry=self._crossing_geometry(source_epoch,members,replay)
+            self.motion.draw(context,members,source_epoch,settings,mode,background,
+                             crossing_geometry=crossing_geometry,
                              plan=self.effective_plan,
                              draw_marks=(not contour_first and self.status not in {'WAITING','MOVING'}
                                          and (_capture_dispatch is None or not _capture_dispatch.defer_marks(self, context))),
-                             replay=replay, defer_mark_rebuild=self._defer_author_marks(context, members, replay))
+                             replay=replay, defer_mark_rebuild=self._defer_author_marks(context, members, replay),
+                             prime_marks=(replay is None and not contour_first and (
+                                 self.status=='PREPARING' or
+                                 (cold and self.status=='WAITING' and self.request==1))))
             self.last_presentation = (mode, context.space_data.shading.type) if replay is None else None
-            if not getattr(self, '_line_boil_active', False):
-                fixed_camera_playback.note_line(context)
+            # Fixed-view playback records only fully resolved authored ink.
+            # An interactive preview is never proof of a ready frame.
             generation_key=(self.request,mode)
             if self.motion_key!=generation_key:
                 self.motion_key=generation_key
@@ -544,7 +1012,8 @@ class State:
                 if name=='style_preparation':self.classify_compute_seconds+=elapsed
             if (isinstance(self.work_progress,dict) and self.work_progress.get('stage') in {'object-classify-wait','style-build-wait','geometry-derive-wait'}) or time.perf_counter()>=deadline:
                 self.status='PREPARING'
-                if _capture_dispatch is None or not _capture_dispatch.in_slice(self, name):
+                if (not self._waiting_for_worker() and
+                        (_capture_dispatch is None or not _capture_dispatch.in_slice(self, name))):
                     context.area.tag_redraw()
                 return False,None
 
@@ -585,11 +1054,27 @@ class State:
         key=(epoch,capture_members,width,height,view,projection,style,perspective,frame,preset_pointer);now=time.perf_counter()
         if boil is not None:
             key+=(_line_boil_key(boil),)
-        key_changed = key != self.key
+        source_body=_read_text_q(preset) if preset is not None else None
+        previous_body=getattr(self,'_held_style_body',None)
+        if previous_body==source_body:source_body=previous_body
+        source_changed=source_body is not previous_body
+        key_changed = key != self.key or source_changed or self.error is not None
         if key_changed:
+            self._burst=self.key is not None and not self.refined and now-self.change_time<.125
             self.cancel_view_work();self.refined=False
-            plan=frozen['plan'] if frozen else (effective_preset(context.scene) if settings.style_mode=='PRESET' else None)
+            donated=[]
+            plan=frozen['plan'] if frozen else (effective_preset(context.scene,_donor=donated,_body=source_body) if settings.style_mode=='PRESET' else None)
+            # A pan/orbit leaves the author controls intact. Resolve again
+            # on frame, scene, source, preset or style changes. Replay owns
+            # independent control snapshots and never borrows live controls.
+            same_controls = (not frozen and self.key is not None
+                             and plan is not None and plan is self.effective_plan
+                             and key[:2] == self.key[:2] and key[6] == self.key[6]
+                             and key[8:] == self.key[8:])
+            if not same_controls or key[2:4] != self.key[2:4] or replay is not None or capture_only:
+                self._forget_views()
             self.effective_plan=plan
+            self.motion_error=None
             if (self.geometry is not None and _matches_capture_style is not None
                     and not _matches_capture_style(self.geometry, settings, plan)):
                 self.cancel_geometry_preparation()
@@ -599,6 +1084,7 @@ class State:
             if preset_pointer is not None and plan is not None:
                 self.width_reuse_key=(_reset_epoch,self.scene,self.layer,capture_members,width,height,view,projection,
                     perspective,frame,preset_pointer,_style_signature(settings,ignore_width_multiplier=True))
+            if source_changed:self.discard_width_reuse()
             prior=self.completed_width_input
             if prior is not None and prior.can_reuse(self.width_reuse_key,settings.width_multiplier,plan):
                 self.width_reuse_candidate=prior
@@ -610,19 +1096,48 @@ class State:
             self.width_reuse=False;self.capture_attempt_seconds=None
             if self.motion is not None and self.geometry_members!=capture_members:
                 self.motion.surface_key=None
-            amounts=frozen['amounts'] if frozen else (_map_amounts(context.scene,plan) if plan is not None else {})
-            patterns=frozen['dashes'] if frozen else (_dash_patterns(context.scene,plan) if plan is not None else {})
+            if same_controls:
+                amounts, patterns = self.map_amounts, self.dash_patterns
+            elif frozen:
+                amounts, patterns = frozen['amounts'], frozen['dashes']
+            elif plan is not None:
+                if donated and (settings.map_amounts_json or settings.dash_patterns_json):
+                    source,static,registry=donated[0]
+                    if (plan is static and settings.preset_text is not None
+                            and source==(context.scene.as_pointer(),settings.preset_text.as_pointer(),settings.preset_revision)
+                            and _style_cache.get(source) is plan):
+                        chain_ui._remember(chain_ui._BINDINGS,source[0],(source[2],plan,registry))
+                amounts, patterns = _map_amounts(context.scene, plan), _dash_patterns(context.scene, plan)
+            else:
+                amounts, patterns = {}, {}
+            self._held_style_body=source_body
+            self._text_witness=(preset_pointer,settings.preset_revision,source_body) if preset is not None else None
+            self._displaying_cached=frozen is not None
             self.key=key;self.map_amounts=amounts;self.dash_patterns=patterns;self.change_time=now
             self.work_started=now;self.work_compute_seconds=self.classify_compute_seconds=0.;self.work_max_step=0.
             self.refined=False;self.error=None;self.request+=1;self.status='WAITING'
+        if (self.geometry_epoch != epoch and self.width_guard is not None
+                and self.width_reuse_candidate is not None and replay is None and not capture_only
+                and self.geometry_preparation is None and self.geometry_members == capture_members
+                and self.geometry is self.width_reuse_candidate.geometry
+                and self.width_guard.unchanged(context, self.geometry, epoch, capture_members[1])
+                and _geometry_epoch(context.scene) == epoch):
+            self._motion_equivalent = epoch, self._motion_epoch(self.geometry_epoch)
+            self.geometry_epoch = epoch
+        if self.refined and not capture_only and replay is None:
+            # Blender reports a drag in a sibling area here too. The key
+            # above already invalidates view, content, frame and style edits.
+            return True
         if _navigation_active(context.window):
             self.navigation_release.moving()
             self.cancel_view_work();self.discard_width_reuse()
             self.change_time=now;self.refined=False;self.status='MOVING';return False
+        if self.refined:return not capture_only
         if not capture_only:
+            if replay is None and self._restore_view(context):
+                return True
             if not self.navigation_release.ready(self.request, now, now-self.change_time, _IDLE_SECONDS):
                 self.status='WAITING';return False
-        if self.refined:return not capture_only
         if self.geometry is None or self.geometry_epoch!=epoch or self.geometry_members!=capture_members:
             self.cancel_view_work();self.cancel_preparation()
             geometry_request=(epoch,capture_members)
@@ -669,6 +1184,7 @@ class State:
             self.chain_phase=prior.phase
             self.phase_token=(_reset_epoch,self.key,self.request) if self.chain_phase is not None else None
             self.width_reuse_candidate=None
+        authored=[]
         plan=self.effective_plan if settings.style_mode=='PRESET' else None
         from .intersection_strokes import _plan as intersection_plan
         need_intersections=plan is not None and settings.intersection_enabled and intersection_plan(plan) is not None
@@ -689,7 +1205,7 @@ class State:
                 if self.preparation_progress.get('phase') == 'waiting_gpu' or time.perf_counter() >= deadline:
                     self.status='PREPARING';context.area.tag_redraw();return False
         elif not need_intersections:self.cancel_preparation()
-        scale=min(1.,2048/max(width,height));rw,rh=max(1,round(width*scale)),max(1,round(height*scale))
+        scale,rw,rh=_preview_dimensions(width,height)
         matrix=rv3d.perspective_matrix.copy()
         if plan is not None and self.chain_phase is None:
             inputs=frozen['chain'] if frozen else _chain_inputs(context.scene,plan)
@@ -730,7 +1246,7 @@ class State:
                 world=None;supports=np.empty((0,2),np.float32)
             else:
                 started=time.perf_counter()
-                segments,supports=(self.geometry.segment_records(rv3d.view_matrix,rv3d.is_perspective,settings)
+                segments,supports=(self.geometry.segment_records(rv3d.view_matrix,rv3d.is_perspective,settings,authored=authored)
                                    if boil is None else (None,None))
                 if boil is None:
                     projected,indices,source_u=project_segments(segments,matrix,rw,rh,with_parameters=True)
@@ -752,12 +1268,20 @@ class State:
                 self.pending_projected=np.empty((sum(len(layer['projected']) for layer in self.pending_layers),2,3),np.float32)
                 elapsed=time.perf_counter()-started
                 self.work_compute_seconds+=elapsed;self.work_max_step=max(self.work_max_step,elapsed)
-            if self.renderer is None or getattr(self,'_line_boil_renderer',False)!=(boil is not None):
+            profiled = boil is None and (settings.style_mode=='BASIC' or
+                        bool(self.pending_layers and '_toon_interval_clip' in self.pending_layers[0]))
+            if (self.renderer is None or getattr(self,'_line_boil_renderer',False)!=(boil is not None)
+                    or (boil is None and profiled != bool(getattr(self.renderer, '_toon_pixel_profile', False)))):
                 started=time.perf_counter()
-                self.renderer=_line_boil_renderer(boil)
+                self._forget_views()
+                self.renderer = _live_renderer() if profiled else _line_boil_renderer(boil)
                 self._line_boil_renderer=boil is not None
                 elapsed=time.perf_counter()-started
                 self.work_compute_seconds+=elapsed;self.work_max_step=max(self.work_max_step,elapsed)
+            if profiled:
+                self.renderer.basic_pen=(np.concatenate(authored)[indices] if authored else np.empty(0,bool)) \
+                    if settings.style_mode=='BASIC' else None
+            self._begin_image(rw,rh)
             self.render_preparation=self.renderer.render_steps(self.geometry,matrix,self.pending_projected,settings,
                 rw,rh,scale,supports,world=world,layers=self.pending_layers)
         ready,_=self._advance('render_preparation',context)
@@ -769,6 +1293,8 @@ class State:
         if self.width_reuse_key is not None:
             self.completed_width_input=Completed(self.width_reuse_key,settings.width_multiplier,plan,
                                                  self.geometry,self.chain_phase)
+            self.width_guard = (WidthGuard.capture(context, self.geometry, epoch)
+                                if replay is None else None)
         self.metrics=dict(generation=self.generation,request=self.request,phase='细化',
             width=rw,height=rh,source_names=self.geometry.names,mesh_count=len(self.geometry.meshes),
             triangles=self.geometry.triangle_count,segments=len(self.pending_projected),nonmanifold_edges=self.geometry.nonmanifold_count,
@@ -780,6 +1306,8 @@ class State:
             settings=dict(line_width=settings.line_width,color=list(settings.line_color),opacity=settings.opacity,
                 visibility=settings.visibility,style_mode=settings.style_mode),style_report=self.pending_style_report,
             settled_seconds=time.perf_counter()-self.change_time)
+        if replay is None and plan is not None and not capture_only:
+            self._published = self._view_stamp(), self.metrics.copy()
         self.history.append(self.metrics.copy());self.history=self.history[-32:]
         self.pending_layers=self.pending_style_report=self.pending_projected=None
         context.area.tag_redraw();return True
@@ -1207,6 +1735,53 @@ def inspect():
                  history=state.history.copy(),**state.metrics) for key,state in _states.items()]
 
 
+
+_current_probe_q=None
+_text_proof_q=None
+def _read_text_q(text):
+    # Single bound on the memo across ALL editors and views. Nothing is
+    # reused from identity, dirty flags, revision counts, or line lengths.
+    global _text_proof_q
+    import sys,threading
+    if threading.current_thread() is not threading.main_thread():
+        raise RuntimeError('Text access requires Blender main thread')
+    check=_current_probe_q
+    if check is None:return text.as_string()
+    if (sys.platform!='win32'
+            or bpy.app.build_hash!=b'02f0899d78e3' or bpy.app.background
+            or type(text) is not bpy.types.Text):
+        return text.as_string()
+    try:
+        saved=_text_proof_q
+        if saved is not None and saved[2]==text.session_uid:
+            body,raw,_=saved
+            same=check(text,raw,bpy.types.TextLine)
+            if same==1:return body
+            if same<0:
+                _text_proof_q=None
+                return text.as_string()
+    except (ReferenceError,IndexError,ValueError,TypeError,AttributeError,RuntimeError,MemoryError):
+        _text_proof_q=None
+        return text.as_string()
+    body=text.as_string()
+    _text_proof_q=None
+    try:
+        if type(body) is str and 4096<=len(body)<=8*1024**2:
+            raw=body.encode('utf8')
+            if len(raw)<=8*1024**2 and check(text,raw,bpy.types.TextLine)==1:
+                _text_proof_q=body,raw,text.session_uid
+    except (ReferenceError,IndexError,ValueError,TypeError,AttributeError,RuntimeError,MemoryError):
+        pass
+    return body
+
+
+def _retry_source(settings):
+    if settings.style_mode!='PRESET':return None
+    text=settings.preset_text
+    if text is None:return None
+    return (text.as_pointer(),settings.preset_revision,_read_text_q(text))
+
+
 def _draw():
     context = bpy.context
     if context.area is None or context.area.type!='VIEW_3D' or context.region_data is None:
@@ -1223,7 +1798,8 @@ def _draw():
     signature=(_geometry_epoch(context.scene),members,context.region.width,context.region.height,context.space_data.shading.type,
                tuple(v for row in context.region_data.perspective_matrix for v in row))
     if key in _errors:
-        if _errors[key]['signature']==signature:
+        if (_errors[key]['signature']==signature and
+                _errors[key].get('retry_source')==_retry_source(settings)):
             return
         # New view/source input is a new attempt. Do not let an old failure
         # suppress the timer wake-up while this new request waits for idle.
@@ -1266,7 +1842,7 @@ def _draw():
                     print('TOON_CAPTURE_ERROR',_capture_failures[-1]['error'],flush=True)
     except Exception:
         error=traceback.format_exc()
-        _errors[key]=dict(signature=signature,error=error)
+        _errors[key]=dict(signature=signature,error=error,retry_source=_retry_source(settings))
         for job in list(_output_jobs.values()):
             if job['key']==key and job['status']=='QUEUED':
                 _finish_output(job,'FAILED','预览生成失败，未导出线图',context.scene)
@@ -1278,6 +1854,7 @@ def _draw():
         print('TOON_VIEWPORT_ERROR',error,flush=True)
         if state is not None:
             state.cancel_view_work();state.cancel_preparation();state.cancel_geometry_preparation()
+            state._forget_views()
             state.discard_width_reuse();state.error=error
 
 
@@ -1306,7 +1883,12 @@ def _changed(scene, graph):
         if relevant:
             _epoch += 1
             pointer=scene.as_pointer()
+            before = _geometry_epoch(scene)
             _scene_epochs[pointer]=_epoch
+            for state in _states.values():
+                if (state.scene == pointer and state.width_guard is not None
+                        and not state.width_guard.notice(graph, before, _epoch)):
+                    state.width_guard = None
             if any(row['type'] in {'Material','Action','Armature','Key'} for row in updates):
                 for state in _states.values():
                     if state.scene==pointer:state.discard_width_reuse()
@@ -1359,6 +1941,8 @@ def _cancel_background_exports():
 @persistent
 @_candidate_runtime.reset_scene
 def _load_pre(*unused):
+    global _text_proof_q
+    _text_proof_q=None
     global _epoch,_reset_epoch
     selector_picker.clear_all()
     _cancel_background_exports()
@@ -1372,6 +1956,7 @@ def _load_pre(*unused):
     _captures.clear()
     _errors.clear()
     _style_cache.clear()
+    _style_sources.clear()
     for job in list(_output_jobs.values()):
         if job['status']=='QUEUED':_finish_output(job,'CANCELLED','工程已关闭，导出已取消')
     for token in list(_camera_runs):_close_camera_run(token)
@@ -1412,6 +1997,7 @@ def _tick():
         render_output._receipt(job)
     live=set()
     curve_scenes=set()
+    live_texts={}
     for window in bpy.context.window_manager.windows:
         navigating=_navigation_active(window)
         if window.scene.as_pointer() not in curve_scenes:
@@ -1433,7 +2019,16 @@ def _tick():
                          window.scene.as_pointer(),window.view_layer.as_pointer())
                     live.add(key)
                     state=_states.get(key)
+                    if (state is not None and not getattr(state,'_displaying_cached',False)
+                            and (key in _errors or state.refined)):
+                        ptr=key[3]
+                        if ptr not in live_texts:
+                            live_texts[ptr]=_retry_source(getattr(window.scene,PROP))
+                        seen=(_errors[key].get('retry_source') if key in _errors else
+                              getattr(state,'_text_witness',None))
+                        needs_redraw |= seen!=live_texts[ptr]
                     needs_redraw |= (key not in _errors and (state is None or not state.refined)
+                                     and (state is None or not state._waiting_for_worker())
                                      and (state is None or _capture_dispatch is None
                                           or not _capture_dispatch.owns(key, state, window, area, region)))
                     needs_redraw|=any(target==key for target,path in _captures)
@@ -1464,6 +2059,8 @@ def _tick():
     scenes={scene.as_pointer() for scene in bpy.data.scenes}
     for pointer in list(_scene_epochs):
         if pointer not in scenes:_scene_epochs.pop(pointer)
+    for pointer in list(_style_sources):
+        if pointer not in scenes:_style_sources.pop(pointer)
     for cache_key in list(_style_cache):
         if cache_key[0] not in scenes:_style_cache.pop(cache_key)
     for pointer in list(_chain_input_cache):
@@ -1471,22 +2068,34 @@ def _tick():
     return 0.016 if _camera_runs or any(s.geometry_preparation is not None or s.preparation is not None or s.style_preparation is not None or s.render_preparation is not None or s.phase_snapshot is not None or s.phase_ticket is not None for s in _states.values()) else 0.1
 
 
-def _preset(scene):
+def _preset(scene,*,_donor=None,_body=None):
     settings=getattr(scene,PROP)
     if settings.preset_text is None:raise ValueError('请先载入样式文档和对象绑定')
     key=(scene.as_pointer(),settings.preset_text.as_pointer(),settings.preset_revision)
-    if key not in _style_cache:
-        wrapped=json.loads(settings.preset_text.as_string())
-        compiled=compile_preset(wrapped['document'],wrapped['recipe'])
+    body=_read_text_q(settings.preset_text) if _body is None else _body
+    matched=_style_sources.get(key[0])
+    if (key not in _style_cache or matched is None or matched[0]!=key
+            or matched[1] is not _style_cache[key] or matched[2]!=body):
+        # A Text editor or another add-on may bypass the panel revision.
+        # Do not publish any replacement until its source has fully validated.
+        wrapped=json.loads(body)
+        # Only a private JSON decode can donate the detached binding
+        # registry. Failures, explicit fresh reads, and dynamically resolved
+        # plans still take the normal validation path.
+        recovered=[] if _donor is not None else None
+        compiled=compile_preset(wrapped['document'],wrapped['recipe'],_owned_recovery=recovered)
+        if recovered and len(recovered)==1 and compiled['raw']==wrapped['document']:
+            _donor.append((key,compiled,recovered[0]))
         for stale in list(_style_cache):
             if stale[0]==key[0]:_style_cache.pop(stale)
         _style_cache[key]=compiled
+        _style_sources[key[0]]=(key,compiled,body)
     return _style_cache[key]
 
 
-def effective_preset(scene,*,static_plan=None,evaluated_scene=None):
+def effective_preset(scene,*,static_plan=None,evaluated_scene=None,_donor=None,_body=None):
     """Freeze one detached pose; author operations keep using _preset."""
-    plan=_preset(scene) if static_plan is None else static_plan
+    plan=_preset(scene,_donor=_donor,_body=_body) if static_plan is None else static_plan
     document=parameter_animation.resolve(scene,plan['raw'],evaluated_scene=evaluated_scene)
     if document is plan['raw']:return plan
     effective=compile_preset(document,plan['recipe_raw'])
@@ -1547,7 +2156,10 @@ def set_preset(scene,document,recipe,*,chain_controls_payload=None,map_amounts_p
     else:
         for element in settings.elements:_sync_element_groups(element,settings)
     _style_cache.clear()
-    _style_cache[(scene.as_pointer(),text.as_pointer(),settings.preset_revision)]=plan
+    _style_sources.clear()
+    saved_key=(scene.as_pointer(),text.as_pointer(),settings.preset_revision)
+    _style_cache[saved_key]=plan
+    _style_sources[saved_key[0]]=(saved_key,plan,body)
     _chain_input_cache.pop(scene.as_pointer(),None)
     if pending_chain_controls is not None:
         chain_ui.initialize(scene,plan,explicit=pending_chain_controls)

@@ -212,7 +212,16 @@ def install(pencil, addon, stack, metrics):
             decline('unavailable_capture_scope')
             scope = None
         if scope is None:
+            # Only a fresh evaluated mesh or a new to_mesh() copy can use
+            # packed columns. Recording, playback and non-view captures stay
+            # on the RNA path. Edit data itself is never eligible.
+            if (context.mode=='EDIT_MESH' and frozen(context.scene) is None and
+                    context.evaluated_depsgraph_get().mode=='VIEWPORT' and
+                    getattr(context,'region_data',None) is not None and
+                    addon._states.get(addon._state_key(context)) is not None):
+                return (yield from geometry._viewport_arrays(source))
             return (yield from source)
+        source = geometry._viewport_arrays(source)
         if rows is not None:
             scope.detached = rows.pipeline
         try:

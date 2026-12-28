@@ -34,7 +34,7 @@ def _chunk(kind, payload):
             + struct.pack('>I', zlib.crc32(kind + payload) & 0xffffffff))
 
 
-def encode_png(pixels, *, pixel_aspect=None):
+def encode_png(pixels, *, pixel_aspect=None, _camera=False):
     """Encode a finite premultiplied linear layer, without modifying its array."""
     width, height = _validate(pixels)
     physical=b''
@@ -52,7 +52,7 @@ def encode_png(pixels, *, pixel_aspect=None):
         physical=_chunk(b'pHYs',struct.pack('>IIB',x,y,1))
     encoder = zlib.compressobj(6)
     compressed = []
-    for source in pixels[::-1]:
+    def quantize(source):
         row = source.astype(np.float64, copy=True)
         rgb = np.divide(row[:, :3], row[:, 3, None],
                         out=np.zeros_like(row[:, :3]), where=row[:, 3, None] > 0)
@@ -63,7 +63,29 @@ def encode_png(pixels, *, pixel_aspect=None):
         row[:, :3] = rgb
         quantized = np.rint(row * 255).astype(np.uint8)
         quantized[quantized[:, 3] == 0, :3] = 0
-        compressed.append(encoder.compress(b'\x00' + quantized.tobytes()))
+        return quantized
+
+    if _camera:
+        # Cap the size of gathered rows even for a fully opaque background.
+        # Alpha zero always quantizes to four zero bytes. Do not threshold
+        # faint lines: every positive value passes the original quantizer.
+        lines = max(1, 65536 // width)
+        image = pixels[::-1]
+        for first in range(0, height, lines):
+            block = image[first:first + lines]
+            packet = np.zeros((len(block), 1 + 4 * width), dtype=np.uint8)
+            target = packet[:, 1:].reshape(len(block), width, 4)
+            mask = block[:, :, 3] > 0
+            count = np.count_nonzero(mask)
+            if count > mask.size // 2:
+                target[:] = quantize(block.reshape(-1, 4)).reshape(block.shape)
+            elif count:
+                target[mask] = quantize(block[mask])
+            compressed.append(encoder.compress(packet))
+    else:
+        for source in pixels[::-1]:
+            quantized = quantize(source)
+            compressed.append(encoder.compress(b'\x00' + quantized.tobytes()))
     compressed.append(encoder.flush())
     return (b'\x89PNG\r\n\x1a\n'
             + _chunk(b'IHDR', struct.pack('>IIBBBBB', width, height, 8, 6, 0, 0, 0))
@@ -73,14 +95,14 @@ def encode_png(pixels, *, pixel_aspect=None):
             + _chunk(b'IEND', b''))
 
 
-def save_png_new(path, pixels, *, pixel_aspect=None):
+def save_png_new(path, pixels, *, pixel_aspect=None, _camera=False):
     """Publish one complete new PNG, refusing existing and late-arriving files."""
     path = Path(path)
     if not path.is_absolute() or path.suffix.lower() != '.png' or not path.parent.is_dir():
         raise ValueError('Choose a new absolute .png path in an existing directory')
     if path.exists() or path.is_symlink():
         raise FileExistsError('PNG already exists; choose a new filename: ' + str(path))
-    encoded = encode_png(pixels,pixel_aspect=pixel_aspect)
+    encoded = encode_png(pixels,pixel_aspect=pixel_aspect,_camera=_camera)
     result = dict(path=str(path), width=pixels.shape[1], height=pixels.shape[0],
                   sha256=hashlib.sha256(encoded).hexdigest(), color_space='sRGB',
                   source_color_space='scene_linear_Rec709', alpha_mode='STRAIGHT', bit_depth=8)
@@ -115,11 +137,11 @@ def save_png_new(path, pixels, *, pixel_aspect=None):
     return result
 
 
-def save_image_new(path, pixels, *, pixel_aspect=None):
+def save_image_new(path, pixels, *, pixel_aspect=None, _camera=False):
     """Select explicit line-image encoding by a supported file extension."""
     suffix = Path(path).suffix.lower()
     if suffix == '.png':
-        return save_png_new(path, pixels, pixel_aspect=pixel_aspect)
+        return save_png_new(path, pixels, pixel_aspect=pixel_aspect, _camera=_camera)
     if suffix == '.exr':
         from .exr_output import save_exr_new
         return save_exr_new(path, pixels, pixel_aspect=pixel_aspect)

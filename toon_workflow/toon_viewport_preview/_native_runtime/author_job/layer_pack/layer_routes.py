@@ -33,9 +33,20 @@ def plain(value):
     raise TypeError('No stable rule identity for this route field')
 
 
-def rule_stamp(groups, actuals, runtime, kwargs):
+def _group_fields(group, cache):
+    if cache is not None:
+        item=cache.get(id(group))
+        if item is not None and item[0] is group:
+            return item[1]
+    row=(tuple(plain(group.get(field)) for field in _GROUP_FIELDS),tuple(sorted(group['brushes'])))
+    if cache is not None and len(cache)<128:
+        cache[id(group)]=(group,row)
+    return row
+
+
+def rule_stamp(groups, actuals, runtime, kwargs, *, cache=None):
     try:
-        return (tuple((tuple(plain(group.get(field)) for field in _GROUP_FIELDS), tuple(sorted(group['brushes'])),
+        return (tuple((*_group_fields(group, cache),
                        tuple(actuals[(group['id'], slot)] for slot in group['brush_slots']),
                        runtime.get(group['id'], True)) for group in groups),
                 tuple(kwargs.get('source_categories', ('selected', 'smoothing'))), kwargs.get('include_open', True),
@@ -86,6 +97,7 @@ class LayerJob:
         f = payload['frame']
         self.camera = view_stamp(f['view'], f['mvp'], f['width'], f['height'], f['perspective'], payload['pixel_scale'])
         self.routes = {}
+        self.rules = {}
         self.native = backend
         self.retained = 0
         self.input_bytes = 0
@@ -123,6 +135,7 @@ class LayerJob:
 
     def retire(self):
         self.routes.clear()
+        self.rules.clear()
         self.input_meshes.clear()
         self.input_bytes = 0
         self.retained = 0
@@ -132,8 +145,15 @@ class Paint:
     def __init__(self, job):
         self.job = job
         self.checked = {}
+        self.proven = {}
+        self.rules = {}
 
     def matches(self, left, right, use_plain_materials, use_parent_masks):
+        identity = (id(left), id(right), use_plain_materials, use_parent_masks)
+        # Repeated immutable inputs can skip signature reconstruction only
+        # after this exact pair passed the ordinary checks in this job.
+        if identity in self.proven:
+            return True
         if left.name != right.name or left.original_edge_count != right.original_edge_count:
             return False
         a, b = left.selector_meta, right.selector_meta
@@ -162,6 +182,8 @@ class Paint:
         # Keep the painter's views alive until publication, preventing later Line
         # storage from reusing an address that already passed this check.
         self.checked[attempt] = same, second
+        if same:
+            self.proven[identity] = left, right
         return same
 
 
@@ -245,7 +267,12 @@ def install(pencil, stack, metrics):
         if context is None or not groups or not all((row.get('edge_sources') or {}).get('enabled') for row in groups):
             return route_base(mesh, groups, actuals, runtime, **kwargs)
         checked = perf_counter()
-        stamp = rule_stamp(groups, actuals, runtime, kwargs)
+        # Two separate, short-lived owners: one for the immutable phase
+        # input, another for this paint pass. All enabled-state, brush
+        # mappings, clip and visibility options are read for every route.
+        from ...._object_core.analytic_visibility import _live_projection
+        stamp = rule_stamp(groups, actuals, runtime, kwargs,
+                           cache=context.rules if _live_projection.get() else None)
         job = context.job if isinstance(context, Paint) else context
         key = mesh.name, stamp
         if stamp is None or mesh.name in job.disabled_names:

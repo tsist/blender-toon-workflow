@@ -43,7 +43,11 @@ class _Phase:
 
 
 class _DetachedPhase(_Phase):
-    __slots__ = ()
+    __slots__ = ('profile',)
+
+    def __init__(self, meshes):
+        super().__init__(meshes)
+        self.profile = None
 
 
 class PreparedInputs:
@@ -88,6 +92,11 @@ class PreparedInputs:
             self._phase.reset(token)
             self._authorized.reset(authorization)
 
+    def profile_owner(self,mesh):
+        state=self._phase.get()
+        return state if (isinstance(state,_DetachedPhase) and self._authorized.get() is mesh
+                         and state.copied_bytes+262144<=self._capacity) else None
+
     def validate(self, router, mesh, groups, wires, certificate):
         state = self._phase.get()
         key = id(mesh)
@@ -129,6 +138,8 @@ class PreparedInputs:
             state = self._phase.get()
             size = copied_bytes(mesh, predicates, columns)
             if state.copied_bytes + size <= self._capacity:
+                if isinstance(state,_DetachedPhase) and state.copied_bytes+size+262144>self._capacity:
+                    state.profile=None
                 entry.columns = columns
                 state.copied_bytes += size
                 metrics = self._metrics

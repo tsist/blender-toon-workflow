@@ -3,6 +3,7 @@ from inspect import getsource
 from os import environ
 from time import perf_counter
 from unittest.mock import patch
+from weakref import WeakKeyDictionary
 
 import numpy as np
 
@@ -134,7 +135,11 @@ def install(pencil,dll,stack,metrics):
     pack_frame.restype = ct.c_int
     metrics.update(raster_frame_uploads=0, raster_frame_rows=0, raster_frame_declines=0,
                    raster_frame_prepare_seconds=0., raster_frame_pack_seconds=0.,
-                   raster_frame_upload_seconds=0., raster_frame_max_bytes=0)
+                   raster_frame_upload_seconds=0., raster_frame_max_bytes=0,
+                   live_record_reuses=0)
+    # One main-thread slot across all areas, released with the owning
+    # renderer. Only loan it to exactly the same 40-float live ABI.
+    scratch = WeakKeyDictionary()
 
     def atlas(renderer, checked, alpha_by_layer, matrix):
         start = perf_counter()
@@ -152,7 +157,8 @@ def install(pencil,dll,stack,metrics):
         bytes_used = width * height * 16
         # Temporary textures stay inside one draw. Preserve streaming on
         # very large frames or graphics backends with smaller texture limits.
-        if (height > texture_limit or bytes_used > 32 * 1024**2 or len(layers) > 4096
+        budget = 48 if getattr(renderer,'live_strokes',False) else 32
+        if (height > texture_limit or bytes_used > budget * 1024**2 or len(layers) > 4096
                 or len({id(layer) for layer, _ in layers}) != len(layers)):
             metrics['raster_frame_declines'] += 1
             return None, {}
@@ -173,7 +179,24 @@ def install(pencil,dll,stack,metrics):
                 offsets[id(layer)] = offset
                 offset += count
             descriptors = (FrameLayer * len(records))(*records)
-            storage = np.zeros((height, width, 4), np.float32)
+            reusable = (getattr(renderer, 'live_strokes', False) and
+                        renderer.line_fields == (('VEC4','intervalClip'), ('VEC4','intervalBounds')))
+            if reusable:
+                # pack_row overwrites every field of both VEC4 extra
+                # columns. Unused base slots 27 and 31 start zero and are
+                # never written. Blank the unused end of the final row.
+                buf = scratch.pop(renderer, None)
+                if buf is None or buf.nbytes < bytes_used:
+                    scratch.clear()
+                    buf = None
+                    capacity = (bytes_used + 1048575) // 1048576
+                    buf = np.zeros(capacity*262144, np.float32)
+                else:
+                    metrics['live_record_reuses'] += 1
+                storage = buf[:bytes_used//4].reshape(height,width,4)
+                storage.reshape(-1)[total*stride*4:] = 0.
+            else:
+                storage = np.zeros((height, width, 4), np.float32)
         except MemoryError:
             metrics['raster_frame_declines'] += 1
             return None, {}
@@ -186,6 +209,9 @@ def install(pencil,dll,stack,metrics):
             raise ValueError(f'Native frame record pack failed ({status})')
         uploaded_at = perf_counter()
         image = texture(storage, optional=True)
+        if reusable and image is not None:
+            scratch.clear()
+            scratch[renderer] = buf
         if image is None:
             metrics['raster_frame_declines'] += 1
             return None, {}
